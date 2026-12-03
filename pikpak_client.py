@@ -6,6 +6,7 @@
 import json
 import logging
 import os
+import threading
 import time
 import urllib.request
 
@@ -20,6 +21,7 @@ _AUTH = "https://user.mypikpak.com"
 _CLIENT_ID = "aal7sToC85zMXEpJ"
 
 _token_cache = {"access_token": "", "expires_at": 0}
+_refresh_lock = threading.Lock()
 
 
 def _post(url: str, body: dict, token: str = "") -> dict:
@@ -76,33 +78,40 @@ def get_access_token() -> tuple[bool, str]:
     now = time.time()
     if _token_cache["access_token"] and _token_cache["expires_at"] - 300 > now:
         return True, _token_cache["access_token"]
-    refresh = (config.PIKPAK_REFRESH_TOKEN or "").strip()
-    if not refresh:
-        return False, "PIKPAK_REFRESH_TOKEN 未配置"
-    try:
-        d = _post(f"{_AUTH}/v1/auth/token", {
-            "grant_type": "refresh_token",
-            "refresh_token": refresh,
-            "client_id": _CLIENT_ID,
-        })
-    except Exception as e:
-        return False, f"token 刷新失败：{e}"
-    at = d.get("access_token", "")
-    if not at:
-        return False, f"token 刷新失败：{str(d)[:120]}"
-    _token_cache["access_token"] = at
-    _token_cache["expires_at"] = now + int(d.get("expires_in", 3600))
-    # refresh_token 可能会轮换：先写内存保证本次运行可用，再写回 .env
-    # 保证重启后 systemd 从 .env 读到的是最新 token，不会用回过期 token
-    new_refresh = d.get("refresh_token")
-    if new_refresh:
-        config.PIKPAK_REFRESH_TOKEN = new_refresh
-        if new_refresh != refresh:
-            try:
-                _persist_refresh_token(new_refresh)
-            except Exception as e:
-                log.warning("refresh_token 写回 .env 失败：%s", e)
-    return True, at
+    # 刷新加锁 + 双检：多个线程同时发现 token 过期时，只让一个去换，
+    # 其余等锁后直接用已刷新的缓存，避免同一 refresh_token 被用两次
+    # （PikPak 轮换机制下后到的响应可能写回已失效的 token）。
+    with _refresh_lock:
+        now = time.time()
+        if _token_cache["access_token"] and _token_cache["expires_at"] - 300 > now:
+            return True, _token_cache["access_token"]
+        refresh = (config.PIKPAK_REFRESH_TOKEN or "").strip()
+        if not refresh:
+            return False, "PIKPAK_REFRESH_TOKEN 未配置"
+        try:
+            d = _post(f"{_AUTH}/v1/auth/token", {
+                "grant_type": "refresh_token",
+                "refresh_token": refresh,
+                "client_id": _CLIENT_ID,
+            })
+        except Exception as e:
+            return False, f"token 刷新失败：{e}"
+        at = d.get("access_token", "")
+        if not at:
+            return False, f"token 刷新失败：{str(d)[:120]}"
+        _token_cache["access_token"] = at
+        _token_cache["expires_at"] = now + int(d.get("expires_in", 3600))
+        # refresh_token 可能会轮换：先写内存保证本次运行可用，再写回 .env
+        # 保证重启后 systemd 从 .env 读到的是最新 token，不会用回过期 token
+        new_refresh = d.get("refresh_token")
+        if new_refresh:
+            config.PIKPAK_REFRESH_TOKEN = new_refresh
+            if new_refresh != refresh:
+                try:
+                    _persist_refresh_token(new_refresh)
+                except Exception as e:
+                    log.warning("refresh_token 写回 .env 失败：%s", e)
+        return True, at
 
 
 def add_offline_task(magnet: str, name: str) -> tuple[bool, str]:

@@ -117,6 +117,36 @@ def _rate_limited(user_id: int) -> bool:
     return False
 
 
+# ---------- JavDB 服务故障 ≠ 没找到 ----------
+# 2026-11-10 教训：token 一掉，所有 /q、/s 都报“没找到”，用户以为号是假的，
+# 实际是服务死了。以后服务故障必须报服务故障，绝不能报“没找到”。
+_JAVDB_DOWN_TEXT = {
+    "auth": "⚠️ JavDB 登录失效了，暂时查不了番，不是没这个号，稍后再试。",
+    "unavailable": "⚠️ JavDB 服务暂时不通，稍后再试。",
+}
+_last_javdb_alert: dict[str, float] = {}
+_JAVDB_ALERT_COOLDOWN = 1800  # 同类告警 30 分钟只报一次
+
+
+async def _alert_javdb_down(bot, kind: str):
+    """token 掉 / 服务不通时私聊管理员（节流），用户侧只看到“稍后再试”。"""
+    now = time.time()
+    if now - _last_javdb_alert.get(kind, 0) < _JAVDB_ALERT_COOLDOWN:
+        return
+    _last_javdb_alert[kind] = now
+    if kind == "auth":
+        text = ("⚠️ 求片 bot：JavDB 登录失效（token 无效），/q、/s 已改回服务不可用提示，"
+                "不再报“没找到”。恢复办法：把本机 ~/.javdb-cli/auth.json 拷到求片服务器覆盖，"
+                "或重新 javdb auth login。")
+    else:
+        text = "⚠️ 求片 bot：JavDB 服务不通（502/线路故障），/q、/s 已提示稍后再试。"
+    for admin_id in config.ADMIN_IDS:
+        try:
+            await bot.send_message(chat_id=admin_id, text=text)
+        except Exception as e:
+            log.warning("javdb alert to admin %s failed: %s", admin_id, e)
+
+
 # ---------- 搜番展示（复用 javdb-ss 逻辑） ----------
 def build_caption(d: dict) -> str:
     number = _esc(d.get("number"))
@@ -230,6 +260,11 @@ async def send_result(msg, code: str):
     thinking = await msg.reply_text(f"🔍 正在搜索 <code>{_esc(code)}</code>…", parse_mode=ParseMode.HTML)
     try:
         result = await fetch_movie(code)
+    except jdb.JavDBError as e:
+        log.warning("fetch failed: javdb %s", e.kind)
+        await thinking.edit_text(_JAVDB_DOWN_TEXT[e.kind], parse_mode=ParseMode.HTML)
+        await _alert_javdb_down(msg.get_bot(), e.kind)
+        return
     except Exception:
         log.exception("fetch failed")
         await thinking.edit_text("⚠️ 搜索出错，稍后再试。")
@@ -304,7 +339,7 @@ async def send_report(app: Application, req: dict, title: str, title_emoji: str,
         try:
             await app.bot.send_photo(
                 chat_id=config.FEEDBACK_GROUP_ID, photo=req["cover_file_id"],
-                caption=text, parse_mode=ParseMode.HTML, has_spoiler=True)
+                caption=text[:1000], parse_mode=ParseMode.HTML, has_spoiler=True)
             return req["cover_file_id"]
         except Exception as e:
             log.warning("send report cached photo failed: %s", e)
@@ -314,7 +349,7 @@ async def send_report(app: Application, req: dict, title: str, title_emoji: str,
             with open(cover_path, "rb") as f:
                 sent = await app.bot.send_photo(
                     chat_id=config.FEEDBACK_GROUP_ID, photo=f,
-                    caption=text, parse_mode=ParseMode.HTML, has_spoiler=True)
+                    caption=text[:1000], parse_mode=ParseMode.HTML, has_spoiler=True)
             return sent.photo[-1].file_id if sent.photo else ""
         except Exception as e:
             log.warning("send report photo failed: %s", e)
@@ -444,7 +479,13 @@ async def handle_request(msg, code: str, user_id: int, username: str, app: Appli
         rule = (wl, daily, cost, label, free)
 
     # 3) 取影片信息
-    result = await fetch_movie(code)
+    try:
+        result = await fetch_movie(code)
+    except jdb.JavDBError as e:
+        log.warning("fetch failed: javdb %s", e.kind)
+        await thinking.edit_text(_JAVDB_DOWN_TEXT[e.kind], parse_mode=ParseMode.HTML)
+        await _alert_javdb_down(app.bot, e.kind)
+        return
     if not result:
         await thinking.edit_text(f"❌ 没找到 <code>{_esc(code)}</code>，检查番号是否正确。",
                                  parse_mode=ParseMode.HTML)
@@ -610,7 +651,7 @@ async def cmd_help(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                  "/pending — 未完结求片\n"
                  "/progress — PikPak离线进度\n"
                  "/retry <code>id或番号</code> — 重试加入PikPak\n"
-                 "私聊发磁力链接 — 选求片加入PikPak（可覆盖）\n"
+                 "私聊发磁力链接 — 选求片加入PikPak（可覆盖，也可不关联直接下载）\n"
                  "/cancel <code>id或番号</code> — 取消求片\n"
                  "/done <code>id</code> — 手动标记入库\n"
                  "/stats — 求片统计\n")
@@ -704,7 +745,11 @@ async def inline_search(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     query = (update.inline_query.query or "").strip()
     if len(query) < 3 or _rate_limited(update.effective_user.id):
         return
-    result = await fetch_movie(query)
+    try:
+        result = await fetch_movie(query)
+    except jdb.JavDBError as e:
+        await _alert_javdb_down(ctx.application.bot, e.kind)
+        return
     if not result:
         return
     d = result["detail"]
@@ -727,7 +772,8 @@ async def cmd_progress(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id):
         return
     rows = db.list_by_status(("pikpak_queued",))
-    if not rows:
+    manual_rows = db.list_manual_tasks(("queued", "downloaded"))
+    if not rows and not manual_rows:
         await update.message.reply_text("📭 PikPak 里没有进行中的离线任务。")
         return
     lines = ["📊 <b>PikPak 离线进度</b>"]
@@ -753,6 +799,23 @@ async def cmd_progress(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             lines.append(f"{head} — ❌ 失败：{_esc(task.get('message','')[:60])}")
             continue
         lines.append(f"{head} — ☁️ {pikpak_client.task_progress_summary(task)}")
+    if manual_rows:
+        lines.append("\n🧲 <b>手动磁力（不关联求片）</b>")
+        for r in manual_rows:
+            task_id = (r["pikpak_task_id"] or "").strip()
+            if not task_id:
+                continue
+            ok, task = await loop.run_in_executor(_sync_executor, pikpak_client.get_task, task_id)
+            if not ok:
+                lines.append(f"\n<code>{_esc(task_id[:12])}</code> — ⚠️ 查不到任务")
+                continue
+            phase = task.get("phase", "")
+            if phase == "PHASE_TYPE_COMPLETE":
+                lines.append(f"\n<code>{_esc(task_id[:12])}</code> — ✅ 已下完")
+            elif phase == "PHASE_TYPE_ERROR":
+                lines.append(f"\n<code>{_esc(task_id[:12])}</code> — ❌ 失败")
+            else:
+                lines.append(f"\n<code>{_esc(task_id[:12])}</code> — ☁️ {pikpak_client.task_progress_summary(task)}")
     await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
 
 
@@ -842,8 +905,62 @@ async def cmd_pending(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
 
 
+DL_PAGE_SIZE = 15
+
+
+def _dl_pick_keyboard(rows, page, src_msg_id):
+    """磁力认领键盘：分页 + 不关联选项。返回 (文本, InlineKeyboardMarkup)。"""
+    total = len(rows)
+    pages = max(1, (total + DL_PAGE_SIZE - 1) // DL_PAGE_SIZE)
+    page = max(0, min(page, pages - 1))
+    kb = [[InlineKeyboardButton(f"#{r['id']} {r['code']}",
+                                callback_data=f"dl:{r['id']}:{src_msg_id}")]
+          for r in rows[page * DL_PAGE_SIZE:(page + 1) * DL_PAGE_SIZE]]
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton("◀ 上一页",
+                                        callback_data=f"dlpg:{page - 1}:{src_msg_id}"))
+    if page < pages - 1:
+        nav.append(InlineKeyboardButton("下一页 ▶",
+                                        callback_data=f"dlpg:{page + 1}:{src_msg_id}"))
+    if nav:
+        kb.append(nav)
+    kb.append([InlineKeyboardButton("🚫 不关联番号，直接下载",
+                                    callback_data=f"dlno:{src_msg_id}")])
+    text = (f"🧲 收到磁力，关联到哪个求片？"
+            f"（第 {page + 1}/{pages} 页，共 {total} 个）")
+    return text, InlineKeyboardMarkup(kb)
+
+
+def _extract_code_from_name(name: str) -> str:
+    """从磁力 dn 名里抠番号（用于追踪 Emby 入库）；抠不到返回空串。
+
+    只认两类：标准番号（字母-数字，如 SSIS-123、200GANA-2535）与
+    FC2-PPV-数字。取第一个匹配；日期、分辨率等数字串不会误中，
+    因为它们前面没有 2 个以上字母。
+    """
+    if not name:
+        return ""
+    m = re.search(r"(FC2-PPV-\d+|\d*[A-Z]{2,10}-\d{2,})", name, re.I)
+    return m.group(1).upper() if m else ""
+
+
+def _magnet_display_name(magnet):
+    """从磁力 dn 参数取显示名，供 PikPak 任务命名；取不到则用默认名。"""
+    try:
+        from urllib.parse import parse_qs, unquote, urlparse
+        qs = parse_qs(urlparse(magnet).query)
+        dn = (qs.get("dn") or [""])[0]
+        name = unquote(dn).strip()
+        if name:
+            return name[:100]
+    except Exception:
+        pass
+    return "管理员手动磁力"
+
+
 async def magnet_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    """管理员私聊发磁力 → 列出未完结求片供选择。"""
+    """管理员私聊发磁力 → 列出未完结求片供选择（分页）。"""
     if update.effective_chat.type != "private" or not is_admin(update.effective_user.id):
         return
     m = MAGNET_RE.search(update.message.text or "")
@@ -855,12 +972,8 @@ async def magnet_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("📭 没有待处理的求片，这个磁力先记下了（未关联）。")
         return
     _pending_magnets[update.message.message_id] = magnet
-    kb = [[InlineKeyboardButton(f"#{r['id']} {r['code']}",
-                               callback_data=f"dl:{r['id']}:{update.message.message_id}")]
-          for r in rows[:20]]
-    await update.message.reply_text(
-        "🧲 收到磁力，关联到哪个求片？",
-        reply_markup=InlineKeyboardMarkup(kb))
+    text, kb = _dl_pick_keyboard(rows, 0, update.message.message_id)
+    await update.message.reply_text(text, reply_markup=kb)
 
 
 async def dl_pick(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -876,11 +989,73 @@ async def dl_pick(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not magnet or not req:
         await query.edit_message_text("❌ 磁力或求片已失效。")
         return
+    if req["status"] not in db.ACTIVE_STATUSES:
+        await query.edit_message_text("❌ 该求片已完结或取消，磁力未加入。")
+        return
     await query.edit_message_text(
         f"☁️ 加入 PikPak <code>{_esc(req['code'])}</code>（#{rid}）…\n稍候。",
         parse_mode=ParseMode.HTML)
     start_download(ctx.application, rid, [{"magnet": magnet, "label": "管理员手动提供"}],
                    notify_chat_id=query.message.chat_id, auto=False)
+
+
+async def dl_page_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """磁力认领翻页：只换键盘，不动待认领磁力。"""
+    query = update.callback_query
+    await query.answer()
+    parts = (query.data or "").split(":")
+    if len(parts) != 3:
+        return
+    try:
+        page, src_msg_id = int(parts[1]), int(parts[2])
+    except ValueError:
+        return
+    if src_msg_id not in _pending_magnets:
+        await query.edit_message_text("❌ 磁力已失效，请重新发送。")
+        return
+    rows = db.list_by_status(("pending", "downloading", "uploading", "failed"))
+    text, kb = _dl_pick_keyboard(rows, page, src_msg_id)
+    try:
+        await query.edit_message_text(text, reply_markup=kb)
+    except Exception:
+        pass  # 连续点翻页导致内容未变时 Telegram 会报错，忽略即可
+
+
+async def dl_no_link_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """管理员选不关联番号：磁力直接进 PikPak，不写求片库、不发求片群通知。"""
+    query = update.callback_query
+    await query.answer()
+    parts = (query.data or "").split(":")
+    if len(parts) != 2:
+        return
+    try:
+        src_msg_id = int(parts[1])
+    except ValueError:
+        return
+    magnet = _pending_magnets.pop(src_msg_id, "")
+    if not magnet:
+        await query.edit_message_text("❌ 磁力已失效，请重新发送。")
+        return
+    await query.edit_message_text("☁️ 正在加入 PikPak（不关联求片）…")
+    name = _magnet_display_name(magnet)
+    loop = asyncio.get_running_loop()
+    ok, result = await loop.run_in_executor(
+        _sync_executor, pikpak_client.add_offline_task, magnet, name)
+    if ok:
+        # 登记手动任务：PikPak 下完 / 入库后私聊通知管理员，不发求片群。
+        db.add_manual_task(result, name, _extract_code_from_name(name),
+                           query.message.chat_id)
+        log.info("manual magnet task %s registered: %s", result, name[:80])
+        await query.message.reply_text(
+            f"☁️ 已加入 PikPak 离线下载（不关联求片）\n"
+            f"🧲 {_esc(name[:80])}\n"
+            f"任务：<code>{_esc(result)}</code>\n"
+            f"下载完成 / 入库后会私聊通知",
+            parse_mode=ParseMode.HTML)
+    else:
+        await query.message.reply_text(
+            f"❌ 加入 PikPak 失败（不关联求片）：{_esc(str(result)[:120])}",
+            parse_mode=ParseMode.HTML)
 
 
 def start_download(app: Application, rid: int, magnets: list,
@@ -1097,6 +1272,63 @@ async def _request_lock(code: str):
                 _request_lock_users[code] = left
 
 
+async def _send_manual_admin(app: Application, chat_id: int, text: str):
+    """给管理员私聊发手动磁力通知；失败静默（不影响状态机）。"""
+    if not chat_id:
+        return
+    try:
+        await app.bot.send_message(chat_id=chat_id, text=text,
+                                   parse_mode=ParseMode.HTML)
+    except Exception:
+        pass
+
+
+async def check_manual_once(app: Application):
+    """检查一次手动磁力（不关联求片）的完成 / 入库，只私聊通知管理员。
+
+    有番号：PikPak 下完后等 Emby 入库再通知（与求片自动入库报告同款）；
+    无番号：无法追踪 Emby 入库，PikPak 下完即通知。
+    状态翻转与通知用 try_manual_transition 保证单次（与 try_fulfill 同款）。
+    """
+    rows = db.list_manual_tasks(("queued", "downloaded"))
+    loop = asyncio.get_running_loop()
+    for r in rows:
+        task_id = r["pikpak_task_id"]
+        ok, task = await loop.run_in_executor(_sync_executor, pikpak_client.get_task, task_id)
+        if not ok:
+            continue  # 瞬态失败（token/网络），下轮再查
+        phase = task.get("phase", "")
+        live_name = task.get("file_name", "") or task.get("name", "") or r["name"]
+        if phase == "PHASE_TYPE_ERROR":
+            if db.try_manual_transition(task_id, "failed", ("queued", "downloaded")):
+                await _send_manual_admin(
+                    app, r["admin_chat_id"],
+                    f"❌ 手动磁力失败：{_esc(live_name[:80])}\n"
+                    f"任务：<code>{_esc(task_id)}</code>")
+            continue
+        if phase != "PHASE_TYPE_COMPLETE":
+            await asyncio.sleep(2)
+            continue
+        code = (r["code"] or "").strip()
+        if not code:
+            if db.try_manual_transition(task_id, "done", ("queued", "downloaded")):
+                await _send_manual_admin(
+                    app, r["admin_chat_id"],
+                    f"✅ 手动磁力已下完（在 PikPak 求片文件夹）：{_esc(live_name[:80])}")
+            continue
+        in_lib, _lib_name = await loop.run_in_executor(
+            _sync_executor, emby_client.is_in_library, code)
+        if in_lib:
+            if db.try_manual_transition(task_id, "fulfilled", ("queued", "downloaded")):
+                await _send_manual_admin(
+                    app, r["admin_chat_id"],
+                    f"🎊 手动磁力已入库：{_esc(live_name[:80])}\n"
+                    f"✅ 状态：已存入媒体库，请刷新观看")
+        elif r["status"] == "queued":
+            db.try_manual_transition(task_id, "downloaded", ("queued",))
+        await asyncio.sleep(2)
+
+
 async def check_library_once(app: Application):
     """检查一次入库，有入库的发群通知（定时任务和 webhook 共用）。
 
@@ -1117,6 +1349,8 @@ async def check_library_once(app: Application):
                                   "✅ 状态：已存入媒体库，请刷新观看")
                 log.info("request #%d fulfilled: %s", r["id"], r["code"])
         await asyncio.sleep(2)
+    # 手动磁力（不关联求片）同轮检查：只私聊通知管理员，不发群。
+    await check_manual_once(app)
 
 
 async def check_library_loop(app: Application):
@@ -1251,6 +1485,8 @@ def main():
     app.add_handler(CommandHandler("done", cmd_done))
     app.add_handler(CommandHandler("stats", cmd_stats))
     app.add_handler(CallbackQueryHandler(dl_pick, pattern=r"^dl:"))
+    app.add_handler(CallbackQueryHandler(dl_page_callback, pattern=r"^dlpg:"))
+    app.add_handler(CallbackQueryHandler(dl_no_link_callback, pattern=r"^dlno:"))
     app.add_handler(CallbackQueryHandler(pick_candidate, pattern=r"^pick:"))
     app.add_handler(CallbackQueryHandler(panel_callback, pattern=r"^qp:"))
     app.add_handler(CallbackQueryHandler(my_page_callback, pattern=r"^my:"))

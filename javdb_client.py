@@ -13,8 +13,41 @@ from config import config
 log = logging.getLogger(__name__)
 
 
-async def _run(*args: str, timeout: int = 60) -> Optional[Any]:
-    """跑一条 javdb 命令，返回解析后的 JSON，失败返回 None。"""
+class JavDBError(Exception):
+    """JavDB 服务本身出问题（不是“没这个号”）。
+
+    kind:
+      - "auth": 登录 token 失效（token 无效 / JWT 签名错）→ 需重新登录
+      - "unavailable": 线路/服务端暂时不通（502、连接失败、超时）
+    调用方必须把它和“没找到”区分开，绝不能报成“没找到”。
+    """
+
+    def __init__(self, kind: str, detail: str = ""):
+        self.kind = kind
+        self.detail = detail
+        super().__init__(f"javdb {kind}: {detail}")
+
+
+_AUTH_SIGNALS = ("token 无效", "jwtverificationerror", "invalid signature",
+                 "401", "未登录", "login required")
+_UNAVAIL_SIGNALS = ("502", "503", "504", "route selection failed",
+                    "connection", "connect", "timeout", "timed out",
+                    "temporary failure", "eof")
+
+
+def _classify(stderr: str) -> str:
+    s = stderr.lower()
+    if any(sig in s for sig in _AUTH_SIGNALS):
+        return "auth"
+    return "unavailable"
+
+
+async def _run(*args: str, timeout: int = 300) -> Optional[Any]:
+    """跑一条 javdb 命令，返回解析后的 JSON。
+
+    只有“命令成功执行但没结果”才返回 None（真没找到）。
+    命令本身失败（token 失效、线路不通、超时）抛 JavDBError。
+    """
     cmd = [config.JAVDB_BIN, *args, "--json"]
     try:
         proc = await asyncio.create_subprocess_exec(
@@ -24,33 +57,61 @@ async def _run(*args: str, timeout: int = 60) -> Optional[Any]:
             stderr=asyncio.subprocess.PIPE,
         )
         stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout)
-        if proc.returncode != 0:
-            log.warning("javdb %s failed: %s", args[:2], stderr.decode()[:200])
+    except asyncio.TimeoutError:
+        raise JavDBError("unavailable", f"javdb {' '.join(args[:2])} 超时")
+    except OSError as e:
+        raise JavDBError("unavailable", f"javdb 启动失败: {e}")
+    if proc.returncode != 0:
+        err = stderr.decode(errors="replace")[:300]
+        if "找不到番号" in err:
+            # 假号：magnets 直接报“找不到番号”且非 0 退出 → 真没这个号，不是服务故障
             return None
+        log.warning("javdb %s failed: %s", args[:2], err[:200])
+        raise JavDBError(_classify(err), err)
+    try:
         return json.loads(stdout.decode())
-    except (asyncio.TimeoutError, json.JSONDecodeError, OSError) as e:
-        log.warning("javdb %s error: %s", args[:2], e)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        # exit 0 但 stdout 不是 JSON（如 magnets 对假号回“找不到番号”纯文本）
+        # → 不是服务故障，是真没结果
         return None
 
 
 async def search_movie(code: str) -> Optional[dict]:
-    """按番号精确搜索，返回第一条结果；搜不到时尝试模糊搜索。"""
+    """按番号精确搜索，返回第一条结果；搜不到时尝试模糊搜索。
+
+    三步都跑完仍无结果才返回 None（真没找到）。
+    注意：code/search 自 2026-11-10 起即使登录也报 JWT 错是常态，
+    所以前两步失败只记下来走下一步，不直接判死刑；
+    只有最后的 magnets 兜底也失败，才抛 JavDBError（调用方须区分处理）。
+    """
     code = code.strip().upper()
     # 1) 先按番号 code 维度查（最准）
-    data = await _run("code", code, "--limit", "5")
-    movies = (data or {}).get("movies") or []
-    for m in movies:
-        if (m.get("number") or "").upper() == code:
-            return m
-    if movies:
-        return movies[0]
     # 2) 退化为关键词搜索
-    data = await _run("search", code, "--zone", "all", "--limit", "5")
-    movies = (data or {}).get("movies") or []
-    for m in movies:
-        if (m.get("number") or "").upper() == code:
-            return m
-    return movies[0] if movies else None
+    for step in ("code", "search"):
+        try:
+            if step == "code":
+                data = await _run("code", code, "--limit", "5")
+            else:
+                data = await _run("search", code, "--zone", "all", "--limit", "5")
+        except JavDBError:
+            data = None
+        movies = (data or {}).get("movies") or []
+        for m in movies:
+            if (m.get("number") or "").upper() == code:
+                return m
+        if movies:
+            return movies[0]
+    # 3) 兜底：2026-11-10 起 JavDB 服务端拒了 code/search 的匿名 token
+    #    （JWTVerificationError: Invalid Signature），登录后 magnets/detail 可用，
+    #    所以改走 magnets 按番号取 movie_id，再取 detail 拿完整影片信息。
+    #    只有 detail 的番号与请求的完全一致才返回，避免错片。
+    data = await _run("magnets", code)
+    movie_id = (data or {}).get("movie_id") or ""
+    if movie_id:
+        detail = await get_detail(movie_id)
+        if detail and (detail.get("number") or "").upper() == code:
+            return detail
+    return None
 
 
 async def get_detail(movie_id: str) -> Optional[dict]:

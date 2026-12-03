@@ -5,6 +5,7 @@ import logging
 import sqlite3
 import time
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from config import config
 
@@ -26,6 +27,17 @@ CREATE TABLE IF NOT EXISTS requests (
 );
 CREATE INDEX IF NOT EXISTS idx_code ON requests(code);
 CREATE INDEX IF NOT EXISTS idx_status ON requests(status);
+CREATE TABLE IF NOT EXISTS manual_tasks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    pikpak_task_id TEXT NOT NULL UNIQUE,
+    name TEXT DEFAULT '',
+    code TEXT DEFAULT '',
+    admin_chat_id INTEGER DEFAULT 0,
+    status TEXT DEFAULT 'queued',
+    created_at REAL DEFAULT 0,
+    updated_at REAL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_manual_status ON manual_tasks(status);
 """
 
 # pending: 等管理员处理 / downloading: 下载中（旧 aria2 流程，保留兼容）
@@ -137,8 +149,56 @@ def try_fulfill(rid: int) -> bool:
         return cur.rowcount > 0
 
 
+# ---------- 手动磁力（不关联求片） ----------
+# 状态：queued（PikPak 未完成）/ downloaded（PikPak 已完成，等 Emby 入库）
+#      fulfilled（已入库，已通知）/ done（无番号，下完即通知，终态）
+#      failed（PikPak 失败，已通知，终态）
+
+def add_manual_task(task_id: str, name: str, code: str, admin_chat_id: int):
+    """登记一个手动磁力任务；task_id 已存在时忽略。"""
+    now = time.time()
+    with _conn() as c:
+        c.execute(
+            "INSERT OR IGNORE INTO manual_tasks"
+            " (pikpak_task_id, name, code, admin_chat_id, status, created_at, updated_at)"
+            " VALUES (?, ?, ?, ?, 'queued', ?, ?)",
+            (task_id, name, code, admin_chat_id, now, now),
+        )
+
+
+def list_manual_tasks(statuses: tuple) -> list[dict]:
+    placeholders = ", ".join("?" * len(statuses))
+    with _conn() as c:
+        rows = c.execute(
+            f"SELECT * FROM manual_tasks WHERE status IN ({placeholders}) ORDER BY created_at",
+            statuses,
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def try_manual_transition(task_id: str, new_status: str, allowed_old: tuple) -> bool:
+    """原子地翻转手动任务状态；只有实际翻转成功才返回 True。
+
+    调用方据此决定是否发通知，避免定时检查与 webhook 检查并发时重复通知。
+    与 requests.try_fulfill 同款先翻转后通知的模式。
+    """
+    placeholders = ", ".join("?" * len(allowed_old))
+    with _conn() as c:
+        cur = c.execute(
+            f"UPDATE manual_tasks SET status = ?, updated_at = ?"
+            f" WHERE pikpak_task_id = ? AND status IN ({placeholders})",
+            (new_status, time.time(), task_id, *allowed_old),
+        )
+        return cur.rowcount > 0
+
+
+_TZ_SHANGHAI = ZoneInfo("Asia/Shanghai")
+
+
 def _day_start() -> float:
-    return time.mktime(datetime.date.today().timetuple())
+    """北京时间当天 0 点的时间戳（服务器时区可能不是东八区）。"""
+    now = datetime.datetime.now(_TZ_SHANGHAI)
+    return datetime.datetime(now.year, now.month, now.day, tzinfo=_TZ_SHANGHAI).timestamp()
 
 
 def count_user_today(user_id: int) -> int:
