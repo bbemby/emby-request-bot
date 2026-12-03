@@ -91,6 +91,12 @@ def add_request(code: str, title_cn: str, user_id: int, username: str) -> int:
         return cur.lastrowid
 
 
+def delete_request(rid: int) -> None:
+    """删除一条求片记录（扣费失败时回滚刚插的记录）。"""
+    with _conn() as c:
+        c.execute("DELETE FROM requests WHERE id = ?", (rid,))
+
+
 def get_request(rid: int) -> dict | None:
     with _conn() as c:
         row = c.execute("SELECT * FROM requests WHERE id = ?", (rid,)).fetchone()

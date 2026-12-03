@@ -325,7 +325,10 @@ async def send_report(app: Application, req: dict, title: str, title_emoji: str,
     返回 cover 的 TG file_id（供复用）。
     """
     code = _esc(req["code"])
-    title_cn = _esc(req.get("title_cn") or "")
+    # 标题先按原文截断再转义：直接对含 HTML 标签的 text 做 [:1000]
+    # 可能切在标签中间导致解析失败；标题是最长的变量，截到 120 字
+    # 即可保证整段 caption 远小于 1024 上限，[:1000] 只作兜底。
+    title_cn = _esc((req.get("title_cn") or "")[:120])
     resource = f"{code} {title_cn}".strip()
     text = (
         f"{title_emoji} {title}\n\n"
@@ -427,7 +430,13 @@ async def handle_request(msg, code: str, user_id: int, username: str, app: Appli
             return
         # pending 但没有下载任务在跑 → 自动重新触发（比如重启后被重置的）
         if (dup["status"] == "pending" and config.AUTO_DOWNLOAD):
-            result = await fetch_movie(code)
+            try:
+                result = await fetch_movie(code)
+            except jdb.JavDBError as e:
+                log.warning("fetch failed: javdb %s", e.kind)
+                await thinking.edit_text(_JAVDB_DOWN_TEXT[e.kind], parse_mode=ParseMode.HTML)
+                await _alert_javdb_down(app.bot, e.kind)
+                return
             magnets = (result or {}).get("magnets") or []
             if magnets:
                 await thinking.edit_text(
@@ -493,10 +502,11 @@ async def handle_request(msg, code: str, user_id: int, username: str, app: Appli
     d = result["detail"]
     title_cn = await asyncio.get_running_loop().run_in_executor(_sync_executor, lambda: translate(d.get("title") or "", src="ja"))
 
-    # 3.5) 扣子弹 + 入库：必须在同番号锁内先复查、再扣费、再插入。
+    # 3.5) 入库 + 扣子弹：必须在同番号锁内先复查、再插入、再扣费。
     # 否则两人同时求同一番号会在步骤 2 双双通过查重，然后重复扣费、
-    # 插出两条记录。每天前 N 次免费；bot 管理员免扣。
-    # Telegram 回复（网络 IO）一律移到锁外，锁内只做复查/扣费/插入。
+    # 插出两条记录。先插记录再扣费：插入失败时还没扣费，扣费失败时删记录，
+    # 子弹不会白扣。每天前 N 次免费；bot 管理员免扣。
+    # Telegram 回复（网络 IO）一律移到锁外，锁内只做复查/插入/扣费。
     dup2 = None
     deduct_error = None
     cost_info = ""
@@ -504,6 +514,14 @@ async def handle_request(msg, code: str, user_id: int, username: str, app: Appli
     async with _request_lock(code):
         dup2 = db.find_active_by_code(code)
         if dup2 is None:
+            # 4) 先入库（插入失败直接报，子弹还没扣）
+            try:
+                rid = db.add_request(code, title_cn, user_id, username)
+            except Exception:
+                log.exception("add_request failed for %s", code)
+                await thinking.edit_text("⚠️ 求片登记失败，请稍后再试。",
+                                         parse_mode=ParseMode.HTML)
+                return
             if rule:
                 _, _, cost, _, free = rule
                 if free:
@@ -514,11 +532,11 @@ async def handle_request(msg, code: str, user_id: int, username: str, app: Appli
                         _sync_executor, bbboss_client.deduct_bullets, user_id, cost)
                     if not ok:
                         deduct_error = str(res)
+                        # 扣费失败：删掉刚插的记录，本次求片不受理
+                        db.delete_request(rid)
+                        rid = None
                     else:
                         cost_info = f"（已扣 {cost} 子弹，余额 {res}）"
-            if deduct_error is None:
-                # 4) 入库
-                rid = db.add_request(code, title_cn, user_id, username)
     if dup2 is not None:
         await thinking.edit_text(
             f"📮 <code>{_esc(code)}</code> 已经有人求过了（#{dup2['id']}），排队中…",
@@ -1208,7 +1226,13 @@ async def cmd_retry(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     thinking = await update.message.reply_text(f"🔍 正在找 <code>{_esc(req['code'])}</code> 的磁力…",
                                                parse_mode=ParseMode.HTML)
-    result = await fetch_movie(req["code"])
+    try:
+        result = await fetch_movie(req["code"])
+    except jdb.JavDBError as e:
+        log.warning("fetch failed: javdb %s", e.kind)
+        await thinking.edit_text(_JAVDB_DOWN_TEXT[e.kind], parse_mode=ParseMode.HTML)
+        await _alert_javdb_down(ctx.application.bot, e.kind)
+        return
     magnets = (result or {}).get("magnets") or []
     if not magnets:
         await thinking.edit_text(f"❌ #{rid} 暂无磁力源。", parse_mode=ParseMode.HTML)
