@@ -37,6 +37,7 @@ import subprocess
 import tempfile
 import time
 from urllib.parse import parse_qs, unquote, urlparse
+import urllib.request
 
 from telegram import (
     BotCommand,
@@ -64,6 +65,8 @@ import pikpak_client
 import emby_client
 import bbboss_client
 import javdb_client as jdb
+import av123_client
+import sukebei_client
 from config import config
 from translator import translate
 
@@ -249,35 +252,96 @@ def build_detail(d: dict, magnets: list[dict]) -> str:
             parts.append(f"\n{i}️⃣ <b>{name}</b>{flag}\n📦 {size}\n<code>{_esc(link)}</code>")
     else:
         parts.append("\n🧲 暂无磁力")
-    parts.append(f'\n🔗 <a href="https://javdb.com/v/{_esc(d.get("id"))}">JavDB 详情页</a>')
+    if d.get("source") == "123av":
+        parts.append(f'\n🔗 <a href="https://123av.com/cn/v/{_esc(d.get("id"))}">123AV 详情页</a>'
+                     f'\n<i>ℹ️ JavDB 暂不可用，本次为备用源（123AV + sukebei）结果</i>')
+    else:
+        parts.append(f'\n🔗 <a href="https://javdb.com/v/{_esc(d.get("id"))}">JavDB 详情页</a>')
     return "\n".join(parts)
 
 
 async def fetch_movie(code: str) -> dict | None:
+    """取影片详情 + 磁力（带缓存），JavDB 挂了或没找到时走备用源。
+
+    主路 JavDB；备用路 123av（详情）+ sukebei（磁力）。JavDB 有片无磁力
+    时也用 sukebei 补磁力。返回 {"detail": ..., "magnets": [...],
+    "source": "javdb" | "fallback"}；两路都无结果时：
+    JavDB 本身报错 → 仍抛 JavDBError（调用方报"源挂了"，别报成"没找到"）；
+    JavDB 明确返回没找到 → 返回 None（真没找到）。
+    """
     key = code.strip().upper()
     hit = _cache_get(key)
     if hit:
         return hit
-    movie = await jdb.search_movie(key)
-    if not movie:
-        return None
+    movie = None
+    javdb_broken = False
     try:
-        detail = await jdb.get_detail(movie["id"])
-    except jdb.JavDBError:
-        # 兜底路径里 movie 本身就是 detail，二次 get_detail 失败就直接用它，
-        # 别让整个 fetch 失败（新6）
-        log.warning("fetch_movie: second get_detail failed for %s, using search result", key)
-        detail = None
-    detail = detail or movie
-    magnets = await jdb.get_magnets(movie["id"], config.MAGNET_COUNT)
-    result = {"detail": detail, "magnets": magnets}
+        movie = await jdb.search_movie(key)
+    except jdb.JavDBError as e:
+        # JavDB 挂了：走备用源，不直接判死刑
+        javdb_broken = True
+        log.warning("fetch_movie: javdb search failed for %s (%s), trying fallback",
+                    key, e.kind)
+    detail = None
+    magnets: list[dict] = []
+    if movie:
+        try:
+            detail = await jdb.get_detail(movie["id"])
+        except jdb.JavDBError:
+            # 兜底路径里 movie 本身就是 detail，二次 get_detail 失败就直接用它，
+            # 别让整个 fetch 失败（新6）
+            log.warning("fetch_movie: second get_detail failed for %s, using search result", key)
+            detail = None
+        detail = detail or movie
+        try:
+            magnets = await jdb.get_magnets(movie["id"], config.MAGNET_COUNT)
+        except jdb.JavDBError as e:
+            log.warning("fetch_movie: javdb magnets failed for %s (%s), trying sukebei",
+                        key, e.kind)
+            magnets = []
+        if not magnets:
+            # JavDB 有片无磁力：sukebei 补磁力
+            magnets = await sukebei_client.search_magnets(key, config.MAGNET_COUNT)
+        result = {"detail": detail, "magnets": magnets, "source": "javdb"}
+    else:
+        # JavDB 没找到或挂了：123av 拿详情 + sukebei 拿磁力
+        detail = await av123_client.get_detail(key)
+        if not detail:
+            if javdb_broken:
+                # JavDB 挂了且备用源也没结果：无法确认是真没找到还是源全挂，按源故障报
+                raise jdb.JavDBError("unavailable", "javdb 与备用源均无结果")
+            return None
+        magnets = await sukebei_client.search_magnets(key, config.MAGNET_COUNT)
+        result = {"detail": detail, "magnets": magnets, "source": "fallback"}
     _cache_set(key, result)
     return result
 
 
-async def _download_cover(movie_number: str, cover_url: str) -> str | None:
+async def _download_cover(movie_number: str, cover_url: str, direct: bool = False) -> str | None:
+    """下载封面到临时目录，返回文件路径；失败返回 None。
+
+    direct=False（默认）：JavDB 封面是加密图，走 javdb assets list/download 解密。
+    direct=True：备用源（123av）封面是直链 JPEG，直接下载，不走 javdb。
+    """
     if not cover_url or not movie_number:
         return None
+    if direct:
+        try:
+            def _fetch_direct():
+                req = urllib.request.Request(cover_url, headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    data = resp.read()
+                if len(data) < 1024:
+                    return None
+                tmpdir = tempfile.mkdtemp(prefix="avcover_")
+                path = os.path.join(tmpdir, "cover.jpg")
+                with open(path, "wb") as f:
+                    f.write(data)
+                return path
+            return await asyncio.to_thread(_fetch_direct)
+        except Exception as e:
+            log.warning("download cover (direct) failed: %s", e)
+            return None
     try:
         def _fetch():
             tmpdir = tempfile.mkdtemp(prefix="jdbcover_")
@@ -335,7 +399,8 @@ async def send_result(msg, code: str):
     d, magnets = result["detail"], result["magnets"]
     await thinking.delete()
     cover = d.get("cover_url")
-    cover_path = await _download_cover(d.get("number") or "", cover) if cover else None
+    cover_path = await _download_cover(d.get("number") or "", cover,
+                                       direct=result.get("source") == "fallback") if cover else None
     cover_dir = os.path.dirname(cover_path) if cover_path else None
     if cover_path:
         caption = await asyncio.get_running_loop().run_in_executor(_sync_executor, build_caption, d)
@@ -602,7 +667,8 @@ async def handle_request(msg, code: str, user_id: int, username: str, app: Appli
 
     # 5) 封面（群通知只发一条：等 PikPak 结果出来由 worker 统一发）
     cover = d.get("cover_url")
-    cover_path = await _download_cover(code, cover) if cover else None
+    cover_path = await _download_cover(code, cover,
+                                       direct=result.get("source") == "fallback") if cover else None
 
     await thinking.edit_text(
         f"📩 求片 <code>{_esc(code)}</code> 已登记（#{rid}）{cost_info}，入库后会通知你！",
