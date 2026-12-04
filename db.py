@@ -198,6 +198,22 @@ def try_manual_transition(task_id: str, new_status: str, allowed_old: tuple) -> 
         return cur.rowcount > 0
 
 
+def delete_old_manual_tasks(days: int = 90) -> int:
+    """清理 N 天前进入终态（fulfilled/done/failed）的手动磁力记录。
+
+    终态记录只占地方，不再参与任何查询；启动时清理一次（新7）。
+    返回清理的行数。
+    """
+    cutoff = time.time() - days * 86400
+    with _conn() as c:
+        cur = c.execute(
+            "DELETE FROM manual_tasks"
+            " WHERE status IN ('fulfilled', 'done', 'failed') AND updated_at < ?",
+            (cutoff,),
+        )
+        return cur.rowcount
+
+
 _TZ_SHANGHAI = ZoneInfo("Asia/Shanghai")
 
 
