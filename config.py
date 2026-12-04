@@ -19,21 +19,13 @@ class Config:
     EMBY_API_KEY: str = _get("EMBY_API_KEY")
 
     # 下载
-    ARIA2_BIN: str = _get("ARIA2_BIN", "aria2c")
     JAVDB_BIN: str = _get("JAVDB_BIN", os.path.expanduser("~/bin/javdb"))
     DOWNLOAD_DIR: str = _get("DOWNLOAD_DIR", os.path.expanduser("~/downloads"))
-
-    # Google Drive（rclone）
-    RCLONE_BIN: str = _get("RCLONE_BIN", "rclone")
-    RCLONE_REMOTE: str = _get("RCLONE_REMOTE", "gdrive")  # rclone remote 名
-    RCLONE_DEST: str = _get("RCLONE_DEST", "emby-requests")  # 目标文件夹
 
     # 调度
     CHECK_INTERVAL_MIN: int = int(_get("CHECK_INTERVAL_MIN", "30") or 30)
 
     # 求片规则（bb_boss 联动）：普通用户每天5次、每次20子弹；白名单每天20次、每次10子弹
-    # 旧 DAILY_LIMIT 已废弃，保留读取兼容但不再使用
-    DAILY_LIMIT: int = int(_get("DAILY_LIMIT", "10") or 10)
     REQ_DAILY_NORMAL: int = int(_get("REQ_DAILY_NORMAL", "5") or 5)
     REQ_COST_NORMAL: int = int(_get("REQ_COST_NORMAL", "20") or 20)
     REQ_DAILY_WHITELIST: int = int(_get("REQ_DAILY_WHITELIST", "20") or 20)

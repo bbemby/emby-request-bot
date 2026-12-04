@@ -767,6 +767,9 @@ async def bare_code_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     text = (update.message.text or "").strip()
     if not CODE_RE.match(text):
         return
+    if _rate_limited(update.effective_user.id):
+        await update.message.reply_text("⏳ 太快了，歇几秒再求。")
+        return
     await handle_request(update.message, text, update.effective_user.id,
                          update.effective_user.username or update.effective_user.first_name,
                          ctx.application)
@@ -954,6 +957,8 @@ async def my_page_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """我的求片翻页按钮：只能由发 /my 的本人点（中10）。"""
     query = update.callback_query
     await query.answer()
+    if _rate_limited(query.from_user.id):
+        return  # 翻页连点限流：3 秒内只响应一次
     if query.message is None:
         return
     parts = (query.data or "").split(":")
@@ -1040,8 +1045,11 @@ def _dl_pick_keyboard(rows, page, src_msg_id):
     return text, InlineKeyboardMarkup(kb)
 
 
-# 分辨率号段：磁力名里的 HD-1080p、4K-2160p 之类不是番号
+# 分辨率号段：磁力名里的 HD-1080p、FHD-1080p 之类不是番号。
+# 但真番号也可能以 720/1080 结尾（如 HIS-720），所以只在前缀本身像
+# 分辨率（HD/FHD/UHD/QHD/SD），或数字后紧跟裸 p（如 1080p）时才否掉。
 _RESOLUTION_NUMS = {"480", "720", "1080", "1440", "2160", "4320"}
+_RESOLUTION_PREFIXES = {"HD", "FHD", "UHD", "QHD", "SD"}
 
 
 def _extract_code_from_name(name: str) -> str:
@@ -1050,8 +1058,10 @@ def _extract_code_from_name(name: str) -> str:
     只认两类：标准番号（字母-数字，如 SSIS-123、200GANA-2535）与
     FC2-PPV-数字。取第一个匹配。
     抠错比抠不到更糟（抠错的手动任务永远等不到入库）：匹配后校验，
-    分辨率号段（HD-1080p、4K-2160p 之类）与 2 位数字（AV-01 之类）
-    一律按"无番号"处理——无番号的手动任务下完即通知，比错追踪更稳。
+    分辨率号段（HD-1080p 之类）与 2 位数字（AV-01 之类）一律按
+    "无番号"处理——无番号的手动任务下完即通知，比错追踪更稳。
+    但真番号也可能以 720/1080 结尾（如 HIS-720）：前缀不像分辨率、
+    数字后也没跟裸 p 时不否掉。
     """
     if not name:
         return ""
@@ -1061,9 +1071,16 @@ def _extract_code_from_name(name: str) -> str:
     code = m.group(1).upper()
     if code.startswith("FC2-PPV-"):
         return code
-    num = code.rsplit("-", 1)[-1]
-    if num in _RESOLUTION_NUMS or len(num) < 3:
+    prefix, num = code.rsplit("-", 1)
+    if len(num) < 3:
         return ""
+    if num in _RESOLUTION_NUMS:
+        # 真番号也可能以 720/1080 结尾（如 HIS-720）：只有前缀本身像
+        # 分辨率，或数字后紧跟裸 p（如 1080p）时才按分辨率否掉
+        tail = name[m.end():m.end() + 2]
+        bare_p = tail[:1].lower() == "p" and (len(tail) < 2 or not tail[1].isalpha())
+        if prefix in _RESOLUTION_PREFIXES or bare_p:
+            return ""
     return code
 
 
@@ -1130,6 +1147,8 @@ async def dl_page_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """磁力认领翻页：只换键盘，不动待认领磁力。"""
     query = update.callback_query
     await query.answer()
+    if _rate_limited(query.from_user.id):
+        return  # 翻页连点限流：3 秒内只响应一次
     parts = (query.data or "").split(":")
     if len(parts) != 3:
         return
@@ -1510,8 +1529,11 @@ async def check_manual_once(app: Application):
 
 
 # 入库检查进行中标志：webhook 的 30 秒去重挡不住一次长检查期间叠加的
-# 并发检查（Emby 挂时一轮可能跑几十分钟），检查跑着时新触发的直接跳过。
+# 并发检查（Emby 挂时一轮可能跑几十分钟）。检查跑着时新触发的不直接
+# 丢掉，而是记一笔、当前这轮跑完后补跑一轮，否则 webhook 触发的入库
+# 通知最多晚一个检查周期（30 分钟）。
 _check_library_running = False
+_check_library_pending = False
 
 
 async def check_library_once(app: Application):
@@ -1521,12 +1543,14 @@ async def check_library_once(app: Application):
     状态翻成 fulfilled 并发通知，杜绝重复入库通知。
     锁只包 try_fulfill 这一句，Emby 查询/发通知/sleep 都在锁外，
     不再让一次检查长时间占着锁、把 webhook 触发的检查挡在外面。
-    另有进行中标志：一次检查还没跑完时，新触发的检查直接跳过，
-    不叠加（打磨 16）。
+    另有进行中标志：一次检查还没跑完时，新触发的检查记一笔、跑完后
+    补跑一轮，不叠加也不丢（打磨 16）。
     """
-    global _check_library_running
+    global _check_library_running, _check_library_pending
     if _check_library_running:
-        log.info("check_library_once skipped: another check is running")
+        # 检查进行中：记一笔，当前这轮跑完后补跑一轮，别直接丢掉
+        _check_library_pending = True
+        log.info("check_library_once deferred: another check is running")
         return
     _check_library_running = True
     try:
@@ -1546,6 +1570,10 @@ async def check_library_once(app: Application):
         await check_manual_once(app)
     finally:
         _check_library_running = False
+        if _check_library_pending:
+            # 检查期间又有触发被记下来了：补跑一轮，别让入库通知晚一个周期
+            _check_library_pending = False
+            asyncio.create_task(check_library_once(app))
 
 
 async def check_library_loop(app: Application):
@@ -1616,8 +1644,6 @@ async def _post_init(app: Application):
     else:
         if n_clean:
             log.info("cleaned %d old manual tasks", n_clean)
-    admin_id = next(iter(config.ADMIN_IDS), None)
-
     # 左下角命令菜单：默认用户 + 管理员专属
     user_cmds = [
         BotCommand("start", "开始使用"),
