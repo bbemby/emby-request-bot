@@ -502,41 +502,66 @@ async def handle_request(msg, code: str, user_id: int, username: str, app: Appli
     d = result["detail"]
     title_cn = await asyncio.get_running_loop().run_in_executor(_sync_executor, lambda: translate(d.get("title") or "", src="ja"))
 
-    # 3.5) 入库 + 扣子弹：必须在同番号锁内先复查、再插入、再扣费。
+    # 3.5) 入库 + 扣子弹：必须在锁内先复查、再插入、再扣费。
     # 否则两人同时求同一番号会在步骤 2 双双通过查重，然后重复扣费、
     # 插出两条记录。先插记录再扣费：插入失败时还没扣费，扣费失败时删记录，
     # 子弹不会白扣。每天前 N 次免费；bot 管理员免扣。
+    # 两层锁：外层同用户锁串行化额度复查+入库+扣费（防并发磨穿免费额度和
+    # 每日上限，不同番号并发也一样），内层同番号锁防重复插记录。
+    # 步骤 2.5 锁外的额度检查只是快筛，以锁内这次复查为准；免费与否也以
+    # 锁内复查的计数为准（锁外判免费、锁内已用完时改走扣费，扣费失败
+    # 按原有流程删记录报扣费失败，不会白嫖也不会透支）。
     # Telegram 回复（网络 IO）一律移到锁外，锁内只做复查/插入/扣费。
     dup2 = None
     deduct_error = None
+    add_failed = False
+    limit_hit = None
     cost_info = ""
     rid = None
-    async with _request_lock(code):
-        dup2 = db.find_active_by_code(code)
-        if dup2 is None:
-            # 4) 先入库（插入失败直接报，子弹还没扣）
-            try:
-                rid = db.add_request(code, title_cn, user_id, username)
-            except Exception:
-                log.exception("add_request failed for %s", code)
-                await thinking.edit_text("⚠️ 求片登记失败，请稍后再试。",
-                                         parse_mode=ParseMode.HTML)
-                return
-            if rule:
-                _, _, cost, _, free = rule
-                if free:
-                    cost_info = "（今日免费）"
-                else:
-                    import asyncio as _aio_dd
-                    ok, res = await _aio_dd.get_running_loop().run_in_executor(
-                        _sync_executor, bbboss_client.deduct_bullets, user_id, cost)
-                    if not ok:
-                        deduct_error = str(res)
-                        # 扣费失败：删掉刚插的记录，本次求片不受理
-                        db.delete_request(rid)
-                        rid = None
+    async with _user_lock(user_id):
+        async with _request_lock(code):
+            dup2 = db.find_active_by_code(code)
+            if dup2 is None:
+                free_now = True
+                if rule:
+                    _, daily, cost, label, _ = rule
+                    n2 = db.count_user_today(user_id)
+                    if n2 >= daily:
+                        limit_hit = (daily, label)
                     else:
-                        cost_info = f"（已扣 {cost} 子弹，余额 {res}）"
+                        free_now = n2 < config.REQ_FREE_DAILY
+                if limit_hit is None:
+                    # 4) 先入库（插入失败直接报，子弹还没扣）
+                    try:
+                        rid = db.add_request(code, title_cn, user_id, username)
+                    except Exception:
+                        log.exception("add_request failed for %s", code)
+                        add_failed = True
+                    if not add_failed and rule:
+                        _, _, cost, _, _ = rule
+                        if free_now:
+                            cost_info = "（今日免费）"
+                        else:
+                            import asyncio as _aio_dd
+                            ok, res = await _aio_dd.get_running_loop().run_in_executor(
+                                _sync_executor, bbboss_client.deduct_bullets, user_id, cost)
+                            if not ok:
+                                deduct_error = str(res)
+                                # 扣费失败：删掉刚插的记录，本次求片不受理
+                                db.delete_request(rid)
+                                rid = None
+                            else:
+                                cost_info = f"（已扣 {cost} 子弹，余额 {res}）"
+    if add_failed:
+        await thinking.edit_text("⚠️ 求片登记失败，请稍后再试。",
+                                 parse_mode=ParseMode.HTML)
+        return
+    if limit_hit is not None:
+        daily, label = limit_hit
+        await thinking.edit_text(
+            f"🚫 你今天求片已达上限（{label} {daily}次/天），明天再来吧！",
+            parse_mode=ParseMode.HTML)
+        return
     if dup2 is not None:
         await thinking.edit_text(
             f"📮 <code>{_esc(code)}</code> 已经有人求过了（#{dup2['id']}），排队中…",
@@ -1111,12 +1136,26 @@ def _magnet_info(m: dict) -> tuple[str, str]:
     return link, f"{m.get('name') or ''} [{cnsub}·{jdb.format_size(m.get('size'))}]"
 
 
+def _is_current_worker(rid: int) -> bool:
+    """本 worker 是否仍是该 rid 的当前下载任务。
+
+    start_download 替换旧任务时只 cancel（异步生效）：旧 worker 在下一次
+    await 之前仍会继续跑，抢先回写 task_id/状态、发群通知，覆盖新 worker
+    的结果（旧任务全试失败还会把新任务已排队的成功状态写回 failed）。
+    一旦不再是当前任务，旧 worker 一律不再回写数据库、不再发群通知。
+    """
+    return _download_tasks.get(rid) is asyncio.current_task()
+
+
 async def _pikpak_worker(app: Application, rid: int, magnets: list,
                          notify_chat_id: int | None, auto: bool,
                          cover_path: str | None = None):
     """PikPak 离线下载：取最优磁力 → 加入 PikPak → 发唯一的群通知。"""
     req = db.get_request(rid)
     if not req:
+        _cleanup_cover(cover_path)
+        return
+    if not _is_current_worker(rid):
         _cleanup_cover(cover_path)
         return
 
@@ -1153,6 +1192,9 @@ async def _pikpak_worker(app: Application, rid: int, magnets: list,
         last_magnet = magnet
         ok, result = await loop.run_in_executor(_sync_executor, pikpak_client.add_offline_task, magnet, req["code"])
         if ok:
+            if not _is_current_worker(rid):
+                _cleanup_cover(cover_path)
+                return
             db.update_status(rid, "pikpak_queued", magnet=magnet, pikpak_task_id=result)
             log.info("#%d pikpak task %s: %s", rid, result, req["code"])
             await _report("☁️",
@@ -1165,12 +1207,18 @@ async def _pikpak_worker(app: Application, rid: int, magnets: list,
         log.warning("#%d magnet failed, trying next: %s", rid, last_error[:120])
 
     if not tried_any:
-        db.update_status(rid, "failed")
-        await _report("❌", "❌ 状态：无可用磁力")
+        if _is_current_worker(rid):
+            db.update_status(rid, "failed")
+            await _report("❌", "❌ 状态：无可用磁力")
+        else:
+            _cleanup_cover(cover_path)
         return
-    db.update_status(rid, "failed", magnet=last_magnet)
-    await _report("❌", f"❌ 状态：加入 PikPak 失败：{_esc(last_error[:120])}")
-    await _notify_admin(f"❌ <b>#{rid}</b> 加入 PikPak 失败：{_esc(last_error[:120])}")
+    if _is_current_worker(rid):
+        db.update_status(rid, "failed", magnet=last_magnet)
+        await _report("❌", f"❌ 状态：加入 PikPak 失败：{_esc(last_error[:120])}")
+        await _notify_admin(f"❌ <b>#{rid}</b> 加入 PikPak 失败：{_esc(last_error[:120])}")
+    else:
+        _cleanup_cover(cover_path)
 
 
 def _cleanup_cover(cover_path: str | None):
@@ -1273,6 +1321,25 @@ _request_lock_users: dict[str, int] = {}
 
 
 @contextlib.asynccontextmanager
+async def _key_lock(key: str):
+    """按 key 互斥的锁：引用计数归零时删除锁，避免 key 种类无界增长。"""
+    async with _request_locks_guard:
+        lock = _request_locks.setdefault(key, asyncio.Lock())
+        _request_lock_users[key] = _request_lock_users.get(key, 0) + 1
+    try:
+        async with lock:
+            yield
+    finally:
+        async with _request_locks_guard:
+            left = _request_lock_users.get(key, 0) - 1
+            if left <= 0:
+                _request_lock_users.pop(key, None)
+                _request_locks.pop(key, None)
+            else:
+                _request_lock_users[key] = left
+
+
+@contextlib.asynccontextmanager
 async def _request_lock(code: str):
     """同番号互斥锁：防止两人同时求同一番号双双通过查重、重复扣费。
 
@@ -1280,20 +1347,21 @@ async def _request_lock(code: str):
     不会把所有求片串行化。引用计数归零时删除锁，避免番号种类
     无界增长。
     """
-    async with _request_locks_guard:
-        lock = _request_locks.setdefault(code, asyncio.Lock())
-        _request_lock_users[code] = _request_lock_users.get(code, 0) + 1
-    try:
-        async with lock:
-            yield
-    finally:
-        async with _request_locks_guard:
-            left = _request_lock_users.get(code, 0) - 1
-            if left <= 0:
-                _request_lock_users.pop(code, None)
-                _request_locks.pop(code, None)
-            else:
-                _request_lock_users[code] = left
+    async with _key_lock(f"code:{code}"):
+        yield
+
+
+@contextlib.asynccontextmanager
+async def _user_lock(user_id: int):
+    """同用户互斥锁：串行化该用户的额度复查+入库+扣费。
+
+    只靠同番号锁不够：同一用户并发求不同番号时，各走各的番号锁，
+    锁外的免费额度/每日上限复查会双双通过，免费额度就被磨穿。
+    用户锁只串行化同一用户，不同用户仍可并行；与同番号锁嵌套时
+    一律用户锁在外、番号锁在内，避免死锁。
+    """
+    async with _key_lock(f"user:{user_id}"):
+        yield
 
 
 async def _send_manual_admin(app: Application, chat_id: int, text: str):
