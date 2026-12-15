@@ -84,6 +84,7 @@ WantedBy=multi-user.target
 
 - **求片去重**：同一番号未完结只保留一条；已在 Emby 的直接提示"已在库"
 - **离线下载**：最优磁力（中字优先）加入 PikPak 云端，多个磁力依次重试；本地不落视频文件
+- **备用源**：JavDB 挂了（token 失效/502）或没找到时，自动走 123av 拿详情（中文标题/封面直链/简介）+ sukebei RSS 拿磁力；JavDB 有片无磁力时也用 sukebei 补磁力。JavBus 因驾考问卷墙（214/144/193 均被拦）暂不可用，见 `jav-tools.md` 备忘
 - **封面**：JavDB 图床图片加密，用 `javdb assets download` 解密后 `has_spoiler=True` 发送；TG file_id 缓存复用
 - **入库检查**：`GET /emby/Items?SearchTerm=<番号>`，标题命中才算数
 - **数据**：SQLite 单文件，求片状态机 pending → pikpak_queued → pikpak_done → fulfilled
