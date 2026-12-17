@@ -1220,6 +1220,9 @@ async def magnet_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def dl_pick(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """管理员选定求片 → 加入 PikPak（可覆盖自动添加）。"""
     query = update.callback_query
+    if query.message is None:
+        await query.answer()
+        return
     if not is_admin(query.from_user.id):
         await query.answer("无权限", show_alert=True)
         return
@@ -1250,6 +1253,9 @@ async def dl_pick(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def dl_page_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """磁力认领翻页：只换键盘，不动待认领磁力。"""
     query = update.callback_query
+    if query.message is None:
+        await query.answer()
+        return
     if not is_admin(query.from_user.id):
         await query.answer("无权限", show_alert=True)
         return
@@ -1277,6 +1283,9 @@ async def dl_page_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def dl_no_link_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """管理员选不关联番号：磁力直接进 PikPak，不写求片库、不发求片群通知。"""
     query = update.callback_query
+    if query.message is None:
+        await query.answer()
+        return
     if not is_admin(query.from_user.id):
         await query.answer("无权限", show_alert=True)
         return
