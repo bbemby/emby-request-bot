@@ -49,10 +49,10 @@ After=network.target
 
 [Service]
 Type=simple
-User=root
-WorkingDirectory=/root/emby-request-bot
-EnvironmentFile=/root/emby-request-bot/.env
-ExecStart=/root/emby-request-bot/venv/bin/python bot.py
+User=embybot
+WorkingDirectory=/home/embybot/emby-request-bot
+EnvironmentFile=/home/embybot/emby-request-bot/.env
+ExecStart=/home/embybot/emby-request-bot/venv/bin/python bot.py
 Restart=always
 RestartSec=10
 
@@ -75,8 +75,8 @@ WantedBy=multi-user.target
 除了每 30 分钟轮询，bot 还监听 Emby webhook 实现秒级入库通知：
 
 1. Emby 装好 Webhooks 插件（Emby → 插件 → Webhooks）
-2. 添加 webhook：URL 填 `http://你的服务器IP:8080/emby-webhook`，事件选 **library.new**
-3. bot 的 `.env` 里配好 `WEBHOOK_PORT`（默认 8080，注意防火墙放行）
+2. 添加 webhook：URL 填 `http://你的服务器IP:8080/emby-webhook?token=<WEBHOOK_TOKEN>`，事件选 **library.new**
+3. bot 的 `.env` 里配好 `WEBHOOK_PORT`（默认 8080，注意防火墙放行）和 `WEBHOOK_TOKEN`（必填，未配时 webhook 一律拒绝）
 
 收到 `library.new` 后 bot 会立即检查一次入库，不用等轮询。
 

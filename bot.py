@@ -27,6 +27,7 @@ Emby webhook（library.new）会立即触发一次同样的检查。
 """
 import asyncio
 import contextlib
+import hmac
 import html
 from concurrent.futures import ThreadPoolExecutor
 import logging
@@ -81,6 +82,9 @@ logging.basicConfig(
 log = logging.getLogger("emby_request_bot")
 
 CODE_RE = re.compile(r"^[A-Z0-9]+-[0-9]+$", re.I)
+# /q、/s 入口校验：标准番号或 FC2-PPV-数字。挡住 --help 这类以 - 开头
+# 的字符串被 javdb CLI 当选项解析（argument injection）。
+CODE_INPUT_RE = re.compile(r"^([A-Z0-9]+-[0-9]+|FC2-PPV-[0-9]+)$", re.I)
 MAGNET_RE = re.compile(r"magnet:\?xt=urn:btih:[a-zA-Z0-9]+", re.I)
 
 STATUS_EMOJI = {
@@ -92,32 +96,39 @@ STATUS_EMOJI = {
 _cache: dict[str, tuple[float, dict]] = {}
 _last_query: dict[int, float] = {}
 _last_photo_query: dict[int, float] = {}
-# 待管理员认领的磁力：msg_id -> (magnet, 存入时间)，24 小时过期。
+# 待管理员认领的磁力："chat_id:msg_id" -> (magnet, 存入时间)，24 小时过期。
+# message_id 是每个聊天独立的，只用 msg_id 做 key 时两个管理员私聊可能
+# 撞同一个 id 互相覆盖，必须带 chat_id。
 # 管理员不点按钮就永久驻留内存，须带时间戳定期清理（打磨 15）。
 _PENDING_MAGNET_TTL = 24 * 3600
-_pending_magnets: dict[int, tuple[str, float]] = {}
+_pending_magnets: dict[str, tuple[str, float]] = {}
 
 
-def _pending_put(msg_id: int, magnet: str) -> None:
+def _pending_key(chat_id: int, msg_id: int) -> str:
+    return f"{chat_id}:{msg_id}"
+
+
+def _pending_put(chat_id: int, msg_id: int, magnet: str) -> None:
     """存入一个待认领磁力。"""
-    _pending_magnets[msg_id] = (magnet, time.time())
+    _pending_magnets[_pending_key(chat_id, msg_id)] = (magnet, time.time())
 
 
-def _pending_get(msg_id: int) -> str:
+def _pending_get(chat_id: int, msg_id: int) -> str:
     """取待认领磁力（不消费）；过期按失效处理并顺手清理。"""
-    item = _pending_magnets.get(msg_id)
+    key = _pending_key(chat_id, msg_id)
+    item = _pending_magnets.get(key)
     if not item:
         return ""
     magnet, ts = item
     if time.time() - ts > _PENDING_MAGNET_TTL:
-        _pending_magnets.pop(msg_id, None)
+        _pending_magnets.pop(key, None)
         return ""
     return magnet
 
 
-def _pending_pop(msg_id: int) -> str:
+def _pending_pop(chat_id: int, msg_id: int) -> str:
     """取走待认领磁力；过期按失效处理。"""
-    item = _pending_magnets.pop(msg_id, None)
+    item = _pending_magnets.pop(_pending_key(chat_id, msg_id), None)
     if not item:
         return ""
     magnet, ts = item
@@ -129,9 +140,9 @@ def _pending_pop(msg_id: int) -> str:
 def _pending_prune() -> None:
     """清理过期的待认领磁力（定时检查每轮顺手跑一次）。"""
     now = time.time()
-    for msg_id in [k for k, (_, ts) in _pending_magnets.items()
+    for key in [k for k, (_, ts) in _pending_magnets.items()
                    if now - ts > _PENDING_MAGNET_TTL]:
-        _pending_magnets.pop(msg_id, None)
+        _pending_magnets.pop(key, None)
 # 进行中的下载任务：rid -> asyncio.Task（支持取消/覆盖）
 _download_tasks: dict[int, asyncio.Task] = {}
 
@@ -159,8 +170,16 @@ def _cache_set(key: str, value: dict):
     _cache[key] = (time.time(), value)
 
 
+def _prune_rate_dict(d: dict[int, float], now: float) -> None:
+    """限流字典只增不减会随用户数涨：超 1000 条时清掉 1 小时前的旧记录。"""
+    if len(d) > 1000:
+        for uid in [u for u, ts in d.items() if now - ts > 3600]:
+            d.pop(uid, None)
+
+
 def _rate_limited(user_id: int) -> bool:
     now = time.time()
+    _prune_rate_dict(_last_query, now)
     if now - _last_query.get(user_id, 0) < config.RATE_LIMIT_SECONDS:
         return True
     _last_query[user_id] = now
@@ -816,7 +835,12 @@ async def cmd_search(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not ctx.args:
         await update.message.reply_text("用法：<code>/s 番号</code>", parse_mode=ParseMode.HTML)
         return
-    await send_result(update.message, " ".join(ctx.args))
+    code = ctx.args[0].strip()
+    if not CODE_INPUT_RE.match(code):
+        await update.message.reply_text(
+            "番号格式不对，例：<code>/s MIDA-497</code>", parse_mode=ParseMode.HTML)
+        return
+    await send_result(update.message, code)
 
 
 async def cmd_request(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -826,6 +850,10 @@ async def cmd_request(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not ctx.args:
         await update.message.reply_text("用法：<code>/q 番号</code>\n例：<code>/q MIDA-497</code>",
                                         parse_mode=ParseMode.HTML)
+        return
+    if not CODE_INPUT_RE.match(ctx.args[0].strip()):
+        await update.message.reply_text(
+            "番号格式不对，例：<code>/q MIDA-497</code>", parse_mode=ParseMode.HTML)
         return
     await handle_request(update.message, ctx.args[0], update.effective_user.id,
                          update.effective_user.username or update.effective_user.first_name,
@@ -852,6 +880,7 @@ async def photo_search(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     user_id = update.effective_user.id
     now = time.time()
+    _prune_rate_dict(_last_photo_query, now)
     if now - _last_photo_query.get(user_id, 0) < 10:
         await update.message.reply_text("⏳ 以图搜番冷却中，歇几秒再试。")
         return
@@ -1183,7 +1212,7 @@ async def magnet_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not rows:
         await update.message.reply_text("📭 没有待处理求片，请重新发送磁力。")
         return
-    _pending_put(update.message.message_id, magnet)
+    _pending_put(update.message.chat_id, update.message.message_id, magnet)
     text, kb = _dl_pick_keyboard(rows, 0, update.message.message_id)
     await update.message.reply_text(text, reply_markup=kb)
 
@@ -1191,6 +1220,9 @@ async def magnet_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def dl_pick(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """管理员选定求片 → 加入 PikPak（可覆盖自动添加）。"""
     query = update.callback_query
+    if not is_admin(query.from_user.id):
+        await query.answer("无权限", show_alert=True)
+        return
     await query.answer()
     parts = (query.data or "").split(":")
     if len(parts) != 3:
@@ -1204,7 +1236,7 @@ async def dl_pick(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text("❌ 该求片已完结或取消，磁力未加入。")
         return
     # 先校验再消费磁力：校验失败时磁力还留在待认领列表里，不丢（新5）
-    magnet = _pending_pop(src_msg_id)
+    magnet = _pending_pop(query.message.chat_id, src_msg_id)
     if not magnet:
         await query.edit_message_text("❌ 磁力已失效，请重新发送。")
         return
@@ -1218,6 +1250,9 @@ async def dl_pick(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def dl_page_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """磁力认领翻页：只换键盘，不动待认领磁力。"""
     query = update.callback_query
+    if not is_admin(query.from_user.id):
+        await query.answer("无权限", show_alert=True)
+        return
     await query.answer()
     if _rate_limited(query.from_user.id):
         return  # 翻页连点限流：3 秒内只响应一次
@@ -1228,7 +1263,7 @@ async def dl_page_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         page, src_msg_id = int(parts[1]), int(parts[2])
     except ValueError:
         return
-    if not _pending_get(src_msg_id):
+    if not _pending_get(query.message.chat_id, src_msg_id):
         await query.edit_message_text("❌ 磁力已失效，请重新发送。")
         return
     rows = db.list_by_status(db.ACTIVE_STATUSES + ("failed",))
@@ -1242,6 +1277,9 @@ async def dl_page_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def dl_no_link_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """管理员选不关联番号：磁力直接进 PikPak，不写求片库、不发求片群通知。"""
     query = update.callback_query
+    if not is_admin(query.from_user.id):
+        await query.answer("无权限", show_alert=True)
+        return
     await query.answer()
     parts = (query.data or "").split(":")
     if len(parts) != 2:
@@ -1252,7 +1290,7 @@ async def dl_no_link_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     # 先不消费磁力：加入成功才 pop，失败时磁力保留、恢复认领键盘，
     # 管理员可再点一次，不用重新发（新5）
-    magnet = _pending_get(src_msg_id)
+    magnet = _pending_get(query.message.chat_id, src_msg_id)
     if not magnet:
         await query.edit_message_text("❌ 磁力已失效，请重新发送。")
         return
@@ -1262,7 +1300,7 @@ async def dl_no_link_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     ok, result = await loop.run_in_executor(
         _sync_executor, pikpak_client.add_offline_task, magnet, name)
     if ok:
-        _pending_pop(src_msg_id)
+        _pending_pop(query.message.chat_id, src_msg_id)
         # 登记手动任务：PikPak 下完 / 入库后私聊通知管理员，不发求片群。
         db.add_manual_task(result, name, _extract_code_from_name(name),
                            query.message.chat_id)
@@ -1666,16 +1704,23 @@ _webhook_last_check = 0.0
 async def _emby_webhook_handler(request):
     """Emby webhook 插件 POST 到这里，library.new 时立即检查入库。"""
     bot_app = request.app["bot_app"]
-    if config.WEBHOOK_TOKEN:
-        if request.query.get("token", "") != config.WEBHOOK_TOKEN:
-            return web.Response(status=403, text="forbidden")
+    # WEBHOOK_TOKEN 必填：未配置一律拒绝，绝不无鉴权放行（8080 是公网口）。
+    # compare_digest 常量时间比较；先 encode 成 bytes，非 ASCII token
+    # 也不会抛 TypeError 变 500。
+    if not config.WEBHOOK_TOKEN:
+        log.error("WEBHOOK_TOKEN 未配置，拒绝 webhook 请求")
+        return web.Response(status=500, text="WEBHOOK_TOKEN not configured")
+    if not hmac.compare_digest(
+            request.query.get("token", "").encode("utf-8"),
+            config.WEBHOOK_TOKEN.encode("utf-8")):
+        return web.Response(status=403, text="forbidden")
     try:
         data = await request.json()
     except Exception:
         data = {}
     event = str(data.get("Event") or data.get("event") or "")
     log.info("emby webhook event: %s", event)
-    # 只认精确的 library.new（token 按要求不强制）；30 秒内重复触发合并为一次，
+    # 只认精确的 library.new；30 秒内重复触发合并为一次，
     # 防止 Emby 连发多条时反复跑全量查询。空 event 不再触发。
     if event.lower() == "library.new":
         global _webhook_last_check

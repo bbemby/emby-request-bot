@@ -33,7 +33,7 @@ class Config:
     REQ_FREE_DAILY: int = int(_get("REQ_FREE_DAILY", "2") or 2)  # 每天前 N 次免费
 
     # bb_boss 用户系统（Emby 账号校验 + 子弹扣费）
-    BBOSS_API_URL: str = _get("BBOSS_API_URL", "http://168.110.122.21:8838")
+    BBOSS_API_URL: str = _get("BBOSS_API_URL")  # 必填，在 .env 里配，不写死服务器地址
     BBOSS_API_TOKEN: str = _get("BBOSS_API_TOKEN")
 
     # Emby webhook 接收端口（Emby装webhook插件后POST到 http://服务器:端口/emby-webhook）

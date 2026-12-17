@@ -21,13 +21,15 @@ def _api(path: str, params: dict | None = None, method: str = "GET",
     base = (config.BBOSS_API_URL or "").rstrip("/")
     if not base or not config.BBOSS_API_TOKEN:
         raise RuntimeError("BBOSS_API_URL/TOKEN 未配置")
-    qs = {"token": config.BBOSS_API_TOKEN}
-    qs.update(params or {})
-    url = f"{base}{path}?{urllib.parse.urlencode(qs)}"
+    # token 走 Authorization 头，不进 URL（URL 会落 bb_boss/反代访问日志）
+    url = f"{base}{path}"
+    if params:
+        url += "?" + urllib.parse.urlencode(params)
     body = json.dumps(data).encode("utf-8") if data is not None else None
     req = urllib.request.Request(
         url, data=body, method=method,
-        headers={"Content-Type": "application/json", "User-Agent": "Mozilla/5.0"})
+        headers={"Content-Type": "application/json", "User-Agent": "Mozilla/5.0",
+                 "Authorization": f"Bearer {config.BBOSS_API_TOKEN}"})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
