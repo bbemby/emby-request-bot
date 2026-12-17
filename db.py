@@ -38,6 +38,13 @@ CREATE TABLE IF NOT EXISTS manual_tasks (
     updated_at REAL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_manual_status ON manual_tasks(status);
+CREATE TABLE IF NOT EXISTS request_followers (
+    request_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    username TEXT DEFAULT '',
+    created_at REAL DEFAULT 0,
+    PRIMARY KEY (request_id, user_id)
+);
 """
 
 # pending: 等管理员处理 / downloading: 下载中（旧 aria2 流程，保留兼容）
@@ -52,6 +59,10 @@ def _migrate(c):
     cols = {r[1] for r in c.execute("PRAGMA table_info(requests)")}
     if "pikpak_task_id" not in cols:
         c.execute("ALTER TABLE requests ADD COLUMN pikpak_task_id TEXT DEFAULT ''")
+    if "cost" not in cols:
+        # 实际扣的子弹数（免费/管理员为 0），自助撤回时按此退款；
+        # 老记录默认 0，不退（无从知道当时扣了多少）。
+        c.execute("ALTER TABLE requests ADD COLUMN cost INTEGER DEFAULT 0")
 
 
 @contextlib.contextmanager
@@ -80,13 +91,14 @@ def init_db():
         _migrate(c)
 
 
-def add_request(code: str, title_cn: str, user_id: int, username: str) -> int:
+def add_request(code: str, title_cn: str, user_id: int, username: str,
+                cost: int = 0) -> int:
     now = time.time()
     with _conn() as c:
         cur = c.execute(
-            "INSERT INTO requests (code, title_cn, user_id, username, created_at, updated_at)"
-            " VALUES (?, ?, ?, ?, ?, ?)",
-            (code.upper(), title_cn, user_id, username, now, now),
+            "INSERT INTO requests (code, title_cn, user_id, username, cost,"
+            " created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (code.upper(), title_cn, user_id, username, int(cost), now, now),
         )
         return cur.lastrowid
 
@@ -134,6 +146,25 @@ def update_status(rid: int, status: str, **fields):
         c.execute(f"UPDATE requests SET {sets} WHERE id = ?", (*fields.values(), rid))
 
 
+def try_update_status(rid: int, status: str, allowed_old: tuple, **fields) -> bool:
+    """原子地翻转求片状态：只有当前状态在 allowed_old 里才更新。
+
+    返回 True 表示本次实际翻转成功。撤回/取消用它防并发：worker 刚把
+    pending 翻成 pikpak_queued 时，用户自助撤回不能再成功（也就不会
+    误退款）；反之撤回先成功，worker 也不该把 cancelled 写回去。
+    """
+    fields["status"] = status
+    fields["updated_at"] = time.time()
+    sets = ", ".join(f"{k} = ?" for k in fields)
+    placeholders = ", ".join("?" * len(allowed_old))
+    with _conn() as c:
+        cur = c.execute(
+            f"UPDATE requests SET {sets} WHERE id = ? AND status IN ({placeholders})",
+            (*fields.values(), rid, *allowed_old),
+        )
+        return cur.rowcount > 0
+
+
 def set_cover_file_id(rid: int, file_id: str):
     with _conn() as c:
         c.execute("UPDATE requests SET cover_file_id = ? WHERE id = ?", (file_id, rid))
@@ -153,6 +184,28 @@ def try_fulfill(rid: int) -> bool:
             (time.time(), rid, *ACTIVE_STATUSES),
         )
         return cur.rowcount > 0
+
+
+# ---------- 同求（重复求片记为同求，入库/取消/失败时私聊通知） ----------
+
+def add_follower(rid: int, user_id: int, username: str) -> bool:
+    """记一名同求者；已记过返回 False（不重复记）。"""
+    with _conn() as c:
+        cur = c.execute(
+            "INSERT OR IGNORE INTO request_followers"
+            " (request_id, user_id, username, created_at) VALUES (?, ?, ?, ?)",
+            (rid, user_id, username, time.time()),
+        )
+        return cur.rowcount > 0
+
+
+def list_followers(rid: int) -> list[dict]:
+    with _conn() as c:
+        rows = c.execute(
+            "SELECT * FROM request_followers WHERE request_id = ? ORDER BY created_at",
+            (rid,),
+        ).fetchall()
+        return [dict(r) for r in rows]
 
 
 # ---------- 手动磁力（不关联求片） ----------
@@ -224,10 +277,11 @@ def _day_start() -> float:
 
 
 def count_user_today(user_id: int) -> int:
-    """用户今天求了几部（含已取消，防刷）。"""
+    """用户今天求了几部（不含已撤回/取消的：撤回后次数与免费额度恢复）。"""
     with _conn() as c:
         row = c.execute(
-            "SELECT COUNT(*) FROM requests WHERE user_id = ? AND created_at >= ?",
+            "SELECT COUNT(*) FROM requests WHERE user_id = ? AND created_at >= ?"
+            " AND status != 'cancelled'",
             (user_id, _day_start())).fetchone()
         return row[0] if row else 0
 

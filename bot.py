@@ -456,6 +456,31 @@ def _find_request(arg: str) -> dict | None:
     return req
 
 
+# ---------- 同求 ----------
+def _record_follower(req: dict, user_id: int, username: str) -> str:
+    """重复求片时把当前用户记为同求者，返回要拼到回复后面的提示。
+
+    原求片者本人重复求不记；已记过的不重复记，提示一样。
+    """
+    if req["user_id"] == user_id:
+        return "\n（这是你自己求的片，入库后会通知你）"
+    db.add_follower(req["id"], user_id, username)
+    return "\n🙋 已记为同求，入库后会私聊通知你。"
+
+
+async def _notify_followers(app: Application, req: dict, text: str):
+    """私聊通知同求者（入库/取消/失败）。发不出去忽略，不阻塞主流程。"""
+    for f in db.list_followers(req["id"]):
+        if f["user_id"] == req["user_id"]:
+            continue
+        try:
+            await app.bot.send_message(chat_id=f["user_id"], text=text,
+                                       parse_mode=ParseMode.HTML)
+        except Exception as e:
+            log.warning("notify follower %s for #%d failed: %s",
+                        f["user_id"], req["id"], e)
+
+
 # ---------- 求片通知文案 ----------
 def _user_mention(username: str, user_id: int) -> str:
     name = _esc(username or str(user_id))
@@ -533,18 +558,19 @@ async def handle_request(msg, code: str, user_id: int, username: str, app: Appli
     dup = db.find_active_by_code(code)
     if dup:
         rid = dup["id"]
+        follow_note = _record_follower(dup, user_id, username)
         # PikPak 离线中 → 显示 PikPak 进度
         if dup["status"] == "pikpak_queued" and dup.get("pikpak_task_id"):
             ok, task = await asyncio.get_running_loop().run_in_executor(_sync_executor, pikpak_client.get_task, dup["pikpak_task_id"])
             prog = pikpak_client.task_progress_summary(task) if ok else "查询中…"
             await thinking.edit_text(
-                f"📮 <code>{_esc(code)}</code> 已在 PikPak 离线中（#{rid}）\n{prog}",
+                f"📮 <code>{_esc(code)}</code> 已在 PikPak 离线中（#{rid}）\n{prog}{follow_note}",
                 parse_mode=ParseMode.HTML)
             return
         # 正在处理 → 简单提示
         if rid in _download_tasks:
             await thinking.edit_text(
-                f"📮 <code>{_esc(code)}</code> 正在处理中（#{rid}）…",
+                f"📮 <code>{_esc(code)}</code> 正在处理中（#{rid}）…{follow_note}",
                 parse_mode=ParseMode.HTML)
             return
         # pending 但没有下载任务在跑 → 自动重新触发（比如重启后被重置的）
@@ -559,12 +585,12 @@ async def handle_request(msg, code: str, user_id: int, username: str, app: Appli
             magnets = (result or {}).get("magnets") or []
             if magnets:
                 await thinking.edit_text(
-                    f"📮 <code>{_esc(code)}</code> 已在队列（#{rid}），重新加入 PikPak…",
+                    f"📮 <code>{_esc(code)}</code> 已在队列（#{rid}），重新加入 PikPak…{follow_note}",
                     parse_mode=ParseMode.HTML)
                 start_download(app, rid, magnets, auto=True)
                 return
         await thinking.edit_text(
-            f"📮 <code>{_esc(code)}</code> 已经有人求过了（#{rid}），排队中…",
+            f"📮 <code>{_esc(code)}</code> 已经有人求过了（#{rid}），排队中…{follow_note}",
             parse_mode=ParseMode.HTML)
         return
 
@@ -650,8 +676,10 @@ async def handle_request(msg, code: str, user_id: int, username: str, app: Appli
                         free_now = n2 < config.REQ_FREE_DAILY
                 if limit_hit is None:
                     # 4) 先入库（插入失败直接报，子弹还没扣）
+                    actual_cost = cost if (rule and not free_now) else 0
                     try:
-                        rid = db.add_request(code, title_cn, user_id, username)
+                        rid = db.add_request(code, title_cn, user_id, username,
+                                             cost=actual_cost)
                     except Exception:
                         log.exception("add_request failed for %s", code)
                         add_failed = True
@@ -680,8 +708,9 @@ async def handle_request(msg, code: str, user_id: int, username: str, app: Appli
             parse_mode=ParseMode.HTML)
         return
     if dup2 is not None:
+        follow_note = _record_follower(dup2, user_id, username)
         await thinking.edit_text(
-            f"📮 <code>{_esc(code)}</code> 已经有人求过了（#{dup2['id']}），排队中…",
+            f"📮 <code>{_esc(code)}</code> 已经有人求过了（#{dup2['id']}），排队中…{follow_note}",
             parse_mode=ParseMode.HTML)
         return
     if deduct_error is not None:
@@ -723,7 +752,8 @@ def _request_rules_text() -> str:
         f"· 之后：普通用户每次 {config.REQ_COST_NORMAL} 子弹，白名单每次 {config.REQ_COST_WHITELIST} 子弹\n"
         f"· 每日上限：普通 {config.REQ_DAILY_NORMAL} 次，白名单 {config.REQ_DAILY_WHITELIST} 次\n"
         "· 求片前需绑定步兵营地 Emby 账号\n"
-        "· 已在库 / 已有人求过的不扣子弹"
+        "· 已在库 / 已有人求过的不扣子弹（重复求记为同求，入库私聊通知）\n"
+        "· 还没进 PikPak 的求片可用 /cancel id 自助撤回，退子弹、次数恢复"
     )
 
 
@@ -814,7 +844,8 @@ async def cmd_help(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             "/s <code>番号</code> — 搜番\n"
             "/q <code>番号</code> — 求片\n"
             "私聊发番号 / 发图 — 求片 / 以图搜番\n"
-            "/my — 我的求片记录\n\n"
+            "/my — 我的求片记录（带离线进度）\n"
+            "/cancel <code>id</code> — 撤回自己还没进 PikPak 的求片\n\n"
             + _request_rules_text() + "\n\n")
     if is_adm:
         text += ("<b>管理员</b>\n"
@@ -980,7 +1011,11 @@ async def cmd_progress(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             lines.append(f"{head} — ✅ 已下完")
             continue
         if phase == "PHASE_TYPE_ERROR":
-            db.update_status(r["id"], "failed")
+            if db.try_update_status(r["id"], "failed", ("pikpak_queued",)):
+                await _notify_followers(
+                    ctx.application, r,
+                    f"❌ 你同求的 <code>{_esc(r['code'])}</code>（#{r['id']}）"
+                    "PikPak 离线下载失败，如还想要可以重新 /q 求片。")
             lines.append(f"{head} — ❌ 失败：{_esc(task.get('message','')[:60])}")
             continue
         lines.append(f"{head} — ☁️ {pikpak_client.task_progress_summary(task)}")
@@ -1015,8 +1050,51 @@ async def cmd_progress(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 MY_PAGE_SIZE = 10
 
+# /my 进度缓存：task_id -> (查的时间, 进度文案)。60 秒内重复打开
+# /my 不再打 PikPak；查失败也缓存降级文案，避免反复打挂掉的接口。
+_PROGRESS_CACHE_TTL = 60
+_progress_cache: dict[str, tuple[float, str]] = {}
 
-def _my_page_text(user_id: int, page: int) -> tuple:
+
+async def _queued_progress(rows: list[dict]) -> dict[int, str]:
+    """给 pikpak_queued 的求片查 PikPak 进度，返回 {rid: 进度文案}。
+
+    查不到/没 task_id 的不在结果里，调用方降级显示「PikPak离线中」。
+    同步查询走 _sync_executor 并发查，不卡事件循环（同 /progress）。
+    """
+    now = time.time()
+    result: dict[int, str] = {}
+    todo: list[tuple[int, str]] = []
+    for r in rows:
+        if r["status"] != "pikpak_queued":
+            continue
+        task_id = (r.get("pikpak_task_id") or "").strip()
+        if not task_id:
+            continue
+        cached = _progress_cache.get(task_id)
+        if cached and now - cached[0] < _PROGRESS_CACHE_TTL:
+            if cached[1]:
+                result[r["id"]] = cached[1]
+        else:
+            todo.append((r["id"], task_id))
+    if todo:
+        loop = asyncio.get_running_loop()
+        fetched = await asyncio.gather(*(
+            loop.run_in_executor(_sync_executor, pikpak_client.get_task, tid)
+            for _rid, tid in todo))
+        for (rid, task_id), (ok, task) in zip(todo, fetched):
+            text = pikpak_client.task_progress_summary(task) if ok else ""
+            _progress_cache[task_id] = (now, text)
+            if text:
+                result[rid] = text
+        if len(_progress_cache) > 500:
+            for k in [k for k, (ts, _t) in _progress_cache.items()
+                      if now - ts >= _PROGRESS_CACHE_TTL]:
+                _progress_cache.pop(k, None)
+    return result
+
+
+async def _my_page_text(user_id: int, page: int) -> tuple:
     """组装我的求片某一页。(文本, 按钮)"""
     total = db.count_user_requests(user_id)
     if total == 0:
@@ -1024,12 +1102,14 @@ def _my_page_text(user_id: int, page: int) -> tuple:
     pages = (total + MY_PAGE_SIZE - 1) // MY_PAGE_SIZE
     page = max(0, min(page, pages - 1))
     rows = db.get_user_requests(user_id, MY_PAGE_SIZE, page * MY_PAGE_SIZE)
+    progress = await _queued_progress(rows)
     lines = [f"📋 <b>我的求片</b>（{page + 1}/{pages}，共 {total}）"]
     for r in rows:
         emoji = STATUS_EMOJI.get(r["status"], "•")
         line = f"\n#{r['id']} <code>{_esc(r['code'])}</code> {emoji}"
         if r["status"] == "pikpak_queued":
-            line += " PikPak离线中"
+            line += f" {_esc(progress[r['id']])}" if r["id"] in progress \
+                else " PikPak离线中"
         else:
             line += f" {_esc(r['status'])}"
         if r.get("title_cn"):
@@ -1050,7 +1130,7 @@ async def cmd_my(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.type != "private":
         await update.message.reply_text("请私聊我查看 /my。")
         return
-    text, kb = _my_page_text(update.effective_user.id, 0)
+    text, kb = await _my_page_text(update.effective_user.id, 0)
     await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
 
 
@@ -1078,7 +1158,7 @@ async def my_page_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             return
     except (ValueError, IndexError):
         return
-    text, kb = _my_page_text(query.from_user.id, page)
+    text, kb = await _my_page_text(query.from_user.id, page)
     try:
         await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
     except Exception:
@@ -1421,7 +1501,15 @@ async def _pikpak_worker(app: Application, rid: int, magnets: list,
             if not _is_current_worker(rid):
                 _cleanup_cover(cover_path)
                 return
-            db.update_status(rid, "pikpak_queued", magnet=magnet, pikpak_task_id=result)
+            if not db.try_update_status(rid, "pikpak_queued",
+                                        db.ACTIVE_STATUSES + ("failed",),
+                                        magnet=magnet, pikpak_task_id=result):
+                # 求片刚被撤回/取消：PikPak 任务已加入但不再回写状态，
+                # 免得把 cancelled 复活（任务留在云端，管理员可手动删）
+                log.info("#%d cancelled while adding to pikpak, task %s orphaned",
+                         rid, result)
+                _cleanup_cover(cover_path)
+                return
             log.info("#%d pikpak task %s: %s", rid, result, req["code"])
             await _report("☁️",
                           "☁️ 状态：已加入 PikPak 离线下载\n"
@@ -1433,16 +1521,24 @@ async def _pikpak_worker(app: Application, rid: int, magnets: list,
         log.warning("#%d magnet failed, trying next: %s", rid, last_error[:120])
 
     if not tried_any:
-        if _is_current_worker(rid):
-            db.update_status(rid, "failed")
+        if _is_current_worker(rid) and db.try_update_status(
+                rid, "failed", db.ACTIVE_STATUSES + ("failed",)):
             await _report("❌", "❌ 状态：无可用磁力")
+            await _notify_followers(
+                app, req,
+                f"❌ 你同求的 <code>{_esc(req['code'])}</code>（#{rid}）暂无磁力源求片失败，"
+                "如还想要可以重新 /q 求片。")
         else:
             _cleanup_cover(cover_path)
         return
-    if _is_current_worker(rid):
-        db.update_status(rid, "failed", magnet=last_magnet)
+    if _is_current_worker(rid) and db.try_update_status(
+            rid, "failed", db.ACTIVE_STATUSES + ("failed",), magnet=last_magnet):
         await _report("❌", f"❌ 状态：加入 PikPak 失败：{_esc(last_error[:120])}")
         await _notify_admin(f"❌ <b>#{rid}</b> 加入 PikPak 失败：{_esc(last_error[:120])}")
+        await _notify_followers(
+            app, req,
+            f"❌ 你同求的 <code>{_esc(req['code'])}</code>（#{rid}）加入 PikPak 失败，"
+            "如还想要可以重新 /q 求片。")
     else:
         _cleanup_cover(cover_path)
 
@@ -1460,25 +1556,82 @@ async def _download_worker(app: Application, rid: int, magnets: list,
 
 
 async def cmd_cancel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    """管理员取消求片：/cancel <id或番号>。"""
-    if not is_admin(update.effective_user.id) or not ctx.args:
-        await update.message.reply_text("用法：<code>/cancel id或番号</code>",
-                                        parse_mode=ParseMode.HTML)
+    """取消求片：/cancel <id或番号>。
+
+    管理员可取消任意未完结求片；普通用户只能撤自己 pending（还没进
+    PikPak）的求片，撤回退实际扣的子弹、当日次数恢复。
+    pending 状态取消（不管谁取消）都退子弹给求片人；已进 PikPak 的
+    取消不退（云端任务已在跑）。老记录 cost 为 0，不退也不承诺。
+    """
+    if not ctx.args:
+        await update.message.reply_text(
+            "用法：<code>/cancel id或番号</code>\n"
+            "普通用户只能撤自己还没进 PikPak 的求片（/my 里看 id），"
+            "撤回退子弹、当日次数恢复。",
+            parse_mode=ParseMode.HTML)
         return
     req = _find_request(ctx.args[0])
     if not req:
-        await update.message.reply_text(f"❌ 没找到 { _esc(ctx.args[0]) } 的未完结求片。",
+        await update.message.reply_text(f"❌ 没找到 {_esc(ctx.args[0])} 的未完结求片。",
                                         parse_mode=ParseMode.HTML)
         return
     rid = req["id"]
-    db.update_status(rid, "cancelled")
+    admin = is_admin(update.effective_user.id)
+    if not admin:
+        if req["user_id"] != update.effective_user.id:
+            await update.message.reply_text(
+                "❌ 这不是你的求片，只能撤自己的（/my 里看自己的求片 id）。",
+                parse_mode=ParseMode.HTML)
+            return
+        if req["status"] != "pending":
+            await update.message.reply_text(
+                f"❌ #{rid} <code>{_esc(req['code'])}</code> 已在处理中"
+                f"（{_esc(req['status'])}），不能自助撤回，有问题找管理员。",
+                parse_mode=ParseMode.HTML)
+            return
+    # 原子翻转：普通用户只允许 pending→cancelled，防 worker 刚把状态
+    # 翻成 pikpak_queued 还撤成功误退款；管理员允许任意未完结状态。
+    allowed = db.ACTIVE_STATUSES if admin else ("pending",)
+    if not db.try_update_status(rid, "cancelled", allowed):
+        await update.message.reply_text(
+            f"❌ #{rid} <code>{_esc(req['code'])}</code> 状态刚变了，没撤成，"
+            "用 /my 看一下最新状态。",
+            parse_mode=ParseMode.HTML)
+        return
     # 取消进行中的任务
     task = _download_tasks.pop(rid, None)
     if task and not task.done():
         task.cancel()
+    # 退子弹：只退 pending 时取消的，退实际扣费（cost 字段）
+    refund_note = ""
+    cost = int(req.get("cost") or 0)
+    if req["status"] == "pending" and cost > 0:
+        ok, res = await asyncio.get_running_loop().run_in_executor(
+            _sync_executor, bbboss_client.refund_bullets, req["user_id"], cost)
+        if ok:
+            refund_note = f"已退 {cost} 子弹（余额 {res}），当日次数已恢复。"
+            if admin and req["user_id"] != update.effective_user.id:
+                try:
+                    await ctx.application.bot.send_message(
+                        chat_id=req["user_id"],
+                        text=(f"🚫 你的求片 #{rid} <code>{_esc(req['code'])}</code> "
+                              f"已被管理员取消，{refund_note}"),
+                        parse_mode=ParseMode.HTML)
+                except Exception:
+                    pass
+        else:
+            log.warning("refund %d bullets to %s for #%d failed: %s",
+                        cost, req["user_id"], rid, res)
+            refund_note = (f"⚠️ 应退 {cost} 子弹但退款失败（{_esc(str(res))}），"
+                           "请联系管理员补退。")
+    await _notify_followers(
+        ctx.application, req,
+        f"🚫 你同求的 <code>{_esc(req['code'])}</code>（#{rid}）已被撤回/取消，"
+        "如还想要可以重新 /q 求片。")
+    pikpak_note = "（PikPak 里的离线任务需手动删除）" \
+        if req["status"] in ("pikpak_queued", "pikpak_done") else ""
     await update.message.reply_text(
-        f"🚫 #{rid} <code>{_esc(req['code'])}</code> 已取消。"
-        f"（PikPak 里的离线任务需手动删除）",
+        f"🚫 #{rid} <code>{_esc(req['code'])}</code> 已取消。{refund_note}{pikpak_note}",
         parse_mode=ParseMode.HTML)
 
 
@@ -1531,6 +1684,9 @@ async def cmd_done(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("❌ 没有这个求片。")
         return
     db.update_status(rid, "fulfilled")
+    await _notify_followers(
+        ctx.application, req,
+        f"🎊 你同求的 <code>{_esc(req['code'])}</code> 已入库，请刷新 Emby 观看！")
     await update.message.reply_text(f"✅ #{rid} 已手动标记入库。")
 
 
@@ -1683,6 +1839,10 @@ async def check_library_once(app: Application):
                 if fulfilled:
                     await send_report(app, r, "自动入库报告", "🎊",
                                       "✅ 状态：已存入媒体库，请刷新观看")
+                    await _notify_followers(
+                        app, r,
+                        f"🎊 你同求的 <code>{_esc(r['code'])}</code> 已入库，"
+                        "请刷新 Emby 观看！")
                     log.info("request #%d fulfilled: %s", r["id"], r["code"])
             await asyncio.sleep(2)
         # 手动磁力（不关联求片）同轮检查：只私聊通知管理员，不发群。

@@ -68,6 +68,19 @@ def deduct_bullets(tg_id: int, amount: int) -> tuple[bool, int | str]:
     return False, str(r.get("message") or "扣费失败")
 
 
+def refund_bullets(tg_id: int, amount: int) -> tuple[bool, int | str]:
+    """退子弹（撤回求片时）。amount 为正数。返回 (成功, 新余额 | 错误信息)。"""
+    try:
+        r = _api("/user/update_credit", method="POST",
+                 data={"tg": str(tg_id), "credit": int(amount)})
+    except Exception as e:
+        log.warning("bbboss refund failed: %s", e)
+        return False, "接口异常"
+    if r.get("code") == 200:
+        return True, int((r.get("data") or {}).get("iv", 0))
+    return False, str(r.get("message") or "退款失败")
+
+
 def is_whitelist(user: dict) -> bool:
     return (user or {}).get("lv") == "a"
 
