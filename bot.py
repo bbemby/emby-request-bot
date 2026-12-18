@@ -1,8 +1,8 @@
 """Emby 求片 Bot 主逻辑。
 
 用户端（私聊/群组）：
-  /s <番号>     搜番：遮罩封面 + 中文简介 + 磁力
-  /q <番号>     求片：登记并通知到反馈群
+  /s <番号>     搜番：遮罩封面 + 中文简介 + 磁力（群里也可搜）
+  /q <番号>     求片：仅私聊（群里拒绝，管理员豁免）；磁力多条时先自选一条
   私聊直接发番号  等同 /q
   私聊发图       以图搜番（仅私聊）
   /my           我的求片（仅私聊）
@@ -33,6 +33,7 @@ from concurrent.futures import ThreadPoolExecutor
 import logging
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import tempfile
@@ -148,6 +149,71 @@ def _pending_prune() -> None:
         _pending_magnets.pop(key, None)
 # 进行中的下载任务：rid -> asyncio.Task（支持取消/覆盖）
 _download_tasks: dict[int, asyncio.Task] = {}
+
+# 待用户自选的磁力：token -> {code,user_id,username,magnets,chat_id,msg_id,expires}
+# /q 时磁力多于一条先让用户选（选完才走扣费+入库）；超时未选取消、不扣费。
+_MAGNET_CHOICE_TTL = 600
+_MAGNET_CHOICE_MAX = 8
+_magnet_choices: dict[str, dict] = {}
+
+
+def _magnet_tags(m: dict) -> list[str]:
+    """从磁力名/标记提取关键标签（LTX/中字/4K 等），供自选列表区分。"""
+    name = str(m.get("name") or "")
+    upper = name.upper()
+    tags: list[str] = []
+    if "LTX" in upper:
+        tags.append("LTX")
+    if m.get("cnsub") or "中字" in name or "中文" in name or re.search(r"[-_]C(?![A-Z])", upper):
+        tags.append("中字")
+    if "4K" in upper or "2160" in upper:
+        tags.append("4K")
+    if "UC" in upper or "无码破解" in name or "UNCENSORED" in upper:
+        tags.append("无码破解")
+    if m.get("hd") or "1080" in upper or re.search(r"(?<![A-Z])HD(?![A-Z])", upper):
+        tags.append("高清")
+    if re.search(r"(?<![A-Z])VR(?![A-Z])", upper):
+        tags.append("VR")
+    return tags
+
+
+def _magnet_choice_view(code: str, magnets: list[dict], token: str):
+    """组装自选磁力的文案 + 键盘。"""
+    shown = magnets[:_MAGNET_CHOICE_MAX]
+    lines = [f"🧲 <code>{_esc(code)}</code> 找到 {len(magnets)} 条磁力，选一条下载："]
+    kb = []
+    for i, m in enumerate(shown):
+        tags = _magnet_tags(m)
+        tag_txt = f"[{'·'.join(tags)}] " if tags else ""
+        size = jdb.format_size(m.get("size"))
+        name = str(m.get("name") or "未知")[:60]
+        lines.append(f"\n{i + 1}. {tag_txt}<b>{_esc(name)}</b>\n📦 {size}")
+        btn_label = f"{i + 1}. {'·'.join(tags) + ' · ' if tags else ''}{size}"
+        kb.append([InlineKeyboardButton(btn_label[:60],
+                                        callback_data=f"mq:{token}:{i}")])
+    if len(magnets) > len(shown):
+        lines.append(f"\n（只展示前 {len(shown)} 条，其余可用「自动选」按默认规则挑）")
+    lines.append(f"\n⏱️ {_MAGNET_CHOICE_TTL // 60} 分钟内未选将取消本次求片（不扣子弹）。")
+    kb.append([InlineKeyboardButton("🤖 自动选（默认第 1 条优先）",
+                                    callback_data=f"mq:{token}:a"),
+               InlineKeyboardButton("❌ 取消", callback_data=f"mq:{token}:x")])
+    return "\n".join(lines), InlineKeyboardMarkup(kb)
+
+
+async def _magnet_choice_timeout(app: Application, token: str):
+    """自选超时：清掉待选状态并改文案（不扣费、不登记）。"""
+    await asyncio.sleep(_MAGNET_CHOICE_TTL)
+    item = _magnet_choices.pop(token, None)
+    if not item:
+        return
+    try:
+        await app.bot.edit_message_text(
+            chat_id=item["chat_id"], message_id=item["msg_id"],
+            text=f"⌛ <code>{_esc(item['code'])}</code> 选磁力超时，本次求片已取消（未扣子弹）。\n"
+                 "想求的话重新 /q 即可。",
+            parse_mode=ParseMode.HTML)
+    except Exception:
+        pass
 
 
 def _esc(s) -> str:
@@ -614,8 +680,14 @@ async def send_report(app: Application, req: dict, title: str, title_emoji: str,
     return ""
 
 
-async def handle_request(msg, code: str, user_id: int, username: str, app: Application):
-    """处理一次求片。"""
+async def handle_request(msg, code: str, user_id: int, username: str, app: Application,
+                         chosen_magnets: list | None = None):
+    """处理一次求片。
+
+    chosen_magnets=None 且磁力多于一条时，先让用户自选（选完回调带
+    chosen_magnets 再进本函数，此时重新走全部校验/查重/扣费）；
+    自选单条时只下那一条（失败不偷偷换别的），自动选则传完整列表。
+    """
     code = code.strip().upper()
     thinking = await msg.reply_text(f"📩 正在处理求片 <code>{_esc(code)}</code>…", parse_mode=ParseMode.HTML)
 
@@ -721,6 +793,24 @@ async def handle_request(msg, code: str, user_id: int, username: str, app: Appli
                                  parse_mode=ParseMode.HTML)
         return
     d = result["detail"]
+
+    # 3.2) 自选磁力：多于一条且还没选 → 展示候选等用户点（此时未登记、
+    # 未扣费；超时取消不扣）。pending 重试/管理员手动等内部路径不走这里，
+    # 维持自动选默认。
+    if chosen_magnets is None and config.AUTO_DOWNLOAD and len(result["magnets"]) > 1:
+        token = secrets.token_urlsafe(8)
+        text, kb = _magnet_choice_view(code, result["magnets"], token)
+        await thinking.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=kb,
+                                 disable_web_page_preview=True)
+        _magnet_choices[token] = {
+            "code": code, "user_id": user_id, "username": username,
+            "magnets": result["magnets"], "chat_id": thinking.chat_id,
+            "msg_id": thinking.message_id,
+            "expires": time.time() + _MAGNET_CHOICE_TTL,
+        }
+        asyncio.create_task(_magnet_choice_timeout(app, token))
+        return
+
     title_cn = await asyncio.get_running_loop().run_in_executor(_sync_executor, lambda: translate(d.get("title") or "", src="ja"))
 
     # 3.5) 入库 + 扣子弹：必须在锁内先复查、再插入、再扣费。
@@ -806,9 +896,12 @@ async def handle_request(msg, code: str, user_id: int, username: str, app: Appli
         f"📩 求片 <code>{_esc(code)}</code> 已登记（#{rid}）{cost_info}，入库后会通知你！",
         parse_mode=ParseMode.HTML)
 
-    # 6) 自动下载：依次尝试最优磁力（中字优先）；无磁力也进 worker，由它发唯一的群通知
+    # 6) 自动下载：自选单条只下那一条，自动选依次尝试最优磁力（中字优先）；
+    # 无磁力也进 worker，由它发唯一的群通知
     if config.AUTO_DOWNLOAD:
-        start_download(app, rid, result["magnets"], auto=True, cover_path=cover_path)
+        start_download(app, rid,
+                       chosen_magnets if chosen_magnets is not None else result["magnets"],
+                       auto=True, cover_path=cover_path)
     else:
         # 未开自动下载：worker 不会启动，这里直接发一条求片登记群通知，
         # 否则这条求片在群里完全不可见，管理员得刷 /pending 才知道（中6）
@@ -830,6 +923,8 @@ def _request_rules_text() -> str:
         f"· 之后：普通用户每次 {config.REQ_COST_NORMAL} 子弹，白名单每次 {config.REQ_COST_WHITELIST} 子弹\n"
         f"· 每日上限：普通 {config.REQ_DAILY_NORMAL} 次，白名单 {config.REQ_DAILY_WHITELIST} 次\n"
         "· 求片前需绑定步兵营地 Emby 账号\n"
+        "· 求片只能私聊 bot（群里不能求，/s 搜索群里可以）\n"
+        "· 磁力有多条时可自选下哪一条，10 分钟未选取消且不扣子弹\n"
         "· 已在库 / 已有人求过的不扣子弹（重复求记为同求，入库私聊通知）\n"
         "· 还没进 PikPak 的求片可用 /cancel id 自助撤回，退子弹、次数恢复"
     )
@@ -921,8 +1016,8 @@ async def cmd_help(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     is_adm = is_admin(update.effective_user.id)
     text = ("🎬 <b>Emby 求片 Bot</b>\n\n"
             "<b>用户</b>\n"
-            "/s <code>番号</code> — 搜番\n"
-            "/q <code>番号</code> — 求片\n"
+            "/s <code>番号</code> — 搜番（群里也可）\n"
+            "/q <code>番号</code> — 求片（仅私聊，可自选磁力）\n"
             "私聊发番号 / 发图 — 求片 / 以图搜番\n"
             "/my — 我的求片记录（带离线进度）\n"
             "/cancel <code>id</code> — 撤回自己还没进 PikPak 的求片\n\n"
@@ -954,7 +1049,93 @@ async def cmd_search(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await send_result(update.message, code)
 
 
+async def magnet_choice_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """自选磁力按钮回调：校验本人+未过期，消费后走正常求片流程。"""
+    query = update.callback_query
+    parts = (query.data or "").split(":")
+    if len(parts) != 3:
+        await query.answer()
+        return
+    _, token, choice = parts
+    item = _magnet_choices.get(token)
+    if not item or time.time() > item["expires"]:
+        _magnet_choices.pop(token, None)
+        await query.answer("已超时或已处理，请重新 /q 求片。", show_alert=True)
+        return
+    if query.from_user.id != item["user_id"]:
+        await query.answer("这是别人的求片选择，你不能替他选。", show_alert=True)
+        return
+    if not CODE_INPUT_RE.match(item["code"]):
+        _magnet_choices.pop(token, None)
+        await query.answer("番号格式不对。", show_alert=True)
+        return
+    # 先消费再处理：防重复点击重复扣费（扣费本身另有幂等键兜底）
+    _magnet_choices.pop(token, None)
+    await query.answer()
+    if choice == "x":
+        try:
+            await query.edit_message_text(
+                f"❌ 已取消求片 <code>{_esc(item['code'])}</code>（未扣子弹）。",
+                parse_mode=ParseMode.HTML)
+        except Exception:
+            pass
+        return
+    magnets = item["magnets"]
+    if choice == "a":
+        chosen, label = magnets, "自动选（默认优先）"
+    else:
+        try:
+            idx = int(choice)
+        except ValueError:
+            return
+        if not 0 <= idx < min(len(magnets), _MAGNET_CHOICE_MAX):
+            await query.answer("选项无效，请重新 /q。", show_alert=True)
+            return
+        chosen = [magnets[idx]]
+        tags = _magnet_tags(magnets[idx])
+        label = f"第 {idx + 1} 条" + (f"（{'·'.join(tags)}）" if tags else "")
+    try:
+        await query.edit_message_text(
+            f"🧲 <code>{_esc(item['code'])}</code> 已选{label}，正在受理…",
+            parse_mode=ParseMode.HTML)
+    except Exception:
+        pass
+    await handle_request(query.message, item["code"], item["user_id"],
+                         item["username"], ctx.application, chosen_magnets=chosen)
+
+
+def _is_group_chat(update: Update) -> bool:
+    return update.effective_chat is not None and update.effective_chat.type != "private"
+
+
+async def _reject_group_request(update: Update, ctx: ContextTypes.DEFAULT_TYPE,
+                                code: str = "") -> bool:
+    """群里求片一律拒绝并引导私聊（管理员豁免）；返回 True 表示已拒绝。
+
+    /s 搜索不在此列，群里保留。裸番号/发图本来就只私聊，inline 只有
+    搜索不求片，所以求片入口只有 /q 需要拦。
+    """
+    if not _is_group_chat(update) or is_admin(update.effective_user.id):
+        return False
+    try:
+        bot_username = ctx.bot.username
+    except Exception:
+        bot_username = ""
+    code_txt = f" <code>{_esc(code.strip().upper())}</code>" if code else ""
+    if bot_username:
+        hint = (f"👉 点这里私聊求片：https://t.me/{bot_username}\n"
+                f"私聊发 <code>/q{_esc(' ' + code.strip().upper()) if code else ' 番号'}</code> 即可。")
+    else:
+        hint = "👉 请私聊本 bot 求片。"
+    await update.message.reply_text(
+        f"🚫 求片只能私聊 bot，不能在群里求{code_txt}。\n{hint}",
+        parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+    return True
+
+
 async def cmd_request(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if await _reject_group_request(update, ctx, ctx.args[0] if ctx.args else ""):
+        return
     if _rate_limited(update.effective_user.id):
         await update.message.reply_text("⏳ 太快了，歇几秒再求。")
         return
@@ -2188,6 +2369,7 @@ def main():
     app.add_handler(CallbackQueryHandler(dl_page_callback, pattern=r"^dlpg:"))
     app.add_handler(CallbackQueryHandler(dl_no_link_callback, pattern=r"^dlno:"))
     app.add_handler(CallbackQueryHandler(pick_candidate, pattern=r"^pick:"))
+    app.add_handler(CallbackQueryHandler(magnet_choice_callback, pattern=r"^mq:"))
     app.add_handler(CallbackQueryHandler(panel_callback, pattern=r"^qp:"))
     app.add_handler(CallbackQueryHandler(my_page_callback, pattern=r"^my:"))
     app.add_handler(MessageHandler(filters.PHOTO, photo_search))
