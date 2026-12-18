@@ -168,7 +168,7 @@ def _magnet_tags(m: dict) -> list[str]:
         tags.append("中字")
     if "4K" in upper or "2160" in upper:
         tags.append("4K")
-    if "UC" in upper or "无码破解" in name or "UNCENSORED" in upper:
+    if re.search(r"(?<![A-Z])UC(?![A-Z])", upper) or "无码破解" in name or "UNCENSORED" in upper:
         tags.append("无码破解")
     if m.get("hd") or "1080" in upper or re.search(r"(?<![A-Z])HD(?![A-Z])", upper):
         tags.append("高清")
@@ -339,7 +339,7 @@ def build_detail(d: dict, magnets: list[dict]) -> str:
     if maker:
         parts.append(f"🏢 {maker}")
     if magnets:
-        parts.append(f"\n🧲 <b>磁力 Top{len(magnets)}</b>（中字优先）")
+        parts.append(f"\n🧲 <b>磁力 Top{len(magnets)}</b>（LTX/中字优先）")
         for i, m in enumerate(magnets, 1):
             name = _esc(m.get("name") or "未知")
             size = jdb.format_size(m.get("size"))
