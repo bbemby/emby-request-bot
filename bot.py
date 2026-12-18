@@ -280,44 +280,40 @@ def build_detail(d: dict, magnets: list[dict]) -> str:
     return "\n".join(parts)
 
 
-async def _fallback_magnets(code: str) -> list[dict]:
-    """JavBus + sukebei 合并磁力（按 hash 去重，中字优先 → 高清 → 体积）。"""
-    jb: list[dict] = []
+async def _get_magnets(code: str, javdb_movie_id: str | None = None) -> list[dict]:
+    """磁力获取顺序：JavBus 优先 → JavDB → sukebei。
+
+    JavBus 有结果直接用（高清/体积排序，取 MAGNET_COUNT 条）；
+    JavBus 无结果/不可用才用 JavDB 磁力，再不行用 sukebei。
+    """
     if config.JAVBUS_ENABLED:
         try:
-            jb = await javbus_client.search_magnets(code, 20)
+            jb = await javbus_client.search_magnets(code, config.MAGNET_COUNT)
         except Exception as e:
-            log.warning("fetch_movie: javbus magnets failed for %s: %s", code, e)
-    sk: list[dict] = []
+            log.warning("magnets: javbus failed for %s: %s", code, e)
+            jb = []
+        if jb:
+            return jb
+    if javdb_movie_id:
+        try:
+            mags = await jdb.get_magnets(javdb_movie_id, config.MAGNET_COUNT)
+        except jdb.JavDBError as e:
+            log.warning("magnets: javdb failed for %s (%s), trying sukebei", code, e.kind)
+            mags = []
+        if mags:
+            return mags
     try:
-        sk = await sukebei_client.search_magnets(code, 20)
+        return await sukebei_client.search_magnets(code, config.MAGNET_COUNT)
     except Exception as e:
-        log.warning("fetch_movie: sukebei magnets failed for %s: %s", code, e)
-    merged: dict[str, dict] = {}
-    for m in list(jb) + list(sk):
-        h = (m.get("hash") or "").lower()
-        if not h:
-            continue
-        if h in merged:
-            cur = merged[h]
-            cur["cnsub"] = bool(cur.get("cnsub") or m.get("cnsub"))
-            cur["hd"] = bool(cur.get("hd") or m.get("hd"))
-            if not cur.get("size") and m.get("size"):
-                cur["size"] = m["size"]
-            if not cur.get("name") and m.get("name"):
-                cur["name"] = m["name"]
-        else:
-            merged[h] = dict(m)
-    out = list(merged.values())
-    out.sort(key=lambda m: (bool(m.get("cnsub")), bool(m.get("hd")), m.get("size") or 0), reverse=True)
-    return out[:config.MAGNET_COUNT]
+        log.warning("magnets: sukebei failed for %s: %s", code, e)
+        return []
 
 
 async def fetch_movie(code: str) -> dict | None:
     """取影片详情 + 磁力（带缓存），JavDB 挂了或没找到时走备用源。
 
-    主路 JavDB；备用路 123av（详情）+ sukebei（磁力）。JavDB 有片无磁力
-    时也用 sukebei 补磁力。返回 {"detail": ..., "magnets": [...],
+    详情主路 JavDB、备用路 123av；磁力优先 JavBus → JavDB → sukebei。
+    返回 {"detail": ..., "magnets": [...],
     "source": "javdb" | "fallback"}；两路都无结果时：
     JavDB 本身报错 → 仍抛 JavDBError（调用方报"源挂了"，别报成"没找到"）；
     JavDB 明确返回没找到 → 返回 None（真没找到）。
@@ -346,20 +342,13 @@ async def fetch_movie(code: str) -> dict | None:
             log.warning("fetch_movie: second get_detail failed for %s, using search result", key)
             detail = None
         detail = detail or movie
-        try:
-            magnets = await jdb.get_magnets(movie["id"], config.MAGNET_COUNT)
-        except jdb.JavDBError as e:
-            log.warning("fetch_movie: javdb magnets failed for %s (%s), trying sukebei",
-                        key, e.kind)
-            magnets = []
-        if not magnets:
-            # JavDB 有片无磁力：JavBus + sukebei 补磁力
-            magnets = await _fallback_magnets(key)
+        # 磁力优先走 JavBus，其次 JavDB，再其次 sukebei
+        magnets = await _get_magnets(key, movie["id"])
         result = {"detail": detail, "magnets": magnets, "source": "javdb"}
     else:
-        # JavDB 没找到或挂了：123av 拿详情 + JavBus/sukebei 拿磁力
+        # JavDB 没找到或挂了：123av 拿详情 + JavBus/JavDB/sukebei 拿磁力
         detail = await av123_client.get_detail(key)
-        magnets = await _fallback_magnets(key)
+        magnets = await _get_magnets(key)
         if not detail:
             if magnets and javdb_broken:
                 # 123av 没详情但 sukebei 有磁力：合成最小详情先让求片能走
