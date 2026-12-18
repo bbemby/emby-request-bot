@@ -61,7 +61,7 @@ class Config:
     META_TIMEOUT: int = int(_get("META_TIMEOUT", "120") or 120)
 
     # 搜番相关（复用 javdb-ss 逻辑）
-    MAGNET_COUNT: int = int(_get("MAGNET_COUNT", "3") or 3)
+    MAGNET_COUNT: int = int(_get("MAGNET_COUNT", "6") or 6)
     RATE_LIMIT_SECONDS: int = int(_get("RATE_LIMIT_SECONDS", "3") or 3)
     CACHE_TTL: int = int(_get("CACHE_TTL", "3600") or 3600)
     TRANS_TARGET: str = _get("TRANS_TARGET", "zh-CN")

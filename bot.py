@@ -177,6 +177,18 @@ def _magnet_tags(m: dict) -> list[str]:
     return tags
 
 
+_MAGNET_TAG_PRIORITY = ("LTX", "中字", "4K", "无码破解", "高清", "VR")
+
+
+def _sort_magnets(magnets: list[dict]) -> list[dict]:
+    """磁力排序：LTX > 中字 > 4K > 无码破解 > 高清 > VR，同级体积大优先。"""
+    def key(m: dict):
+        tags = set(_magnet_tags(m))
+        return tuple(0 if t in tags else 1 for t in _MAGNET_TAG_PRIORITY) + (
+            -(m.get("size") or 0),)
+    return sorted(magnets, key=key)
+
+
 def _magnet_choice_view(code: str, magnets: list[dict], token: str):
     """组装自选磁力的文案 + 键盘。"""
     shown = magnets[:_MAGNET_CHOICE_MAX]
@@ -354,17 +366,19 @@ def build_detail(d: dict, magnets: list[dict]) -> str:
 async def _get_magnets(code: str, javdb_movie_id: str | None = None) -> list[dict]:
     """磁力获取顺序：JavBus 优先 → JavDB → sukebei。
 
-    JavBus 有结果直接用（高清/体积排序，取 MAGNET_COUNT 条）；
-    JavBus 无结果/不可用才用 JavDB 磁力，再不行用 sukebei。
+    JavBus 有结果直接用；JavBus 无结果/不可用才用 JavDB 磁力，再不行用 sukebei。
+    先多取候选池再按 LTX/中字/4K/无码破解/高清/VR 排序，截 MAGNET_COUNT 条，
+    避免 LTX 等排在源站前几条之外被截掉。
     """
+    pool = max(config.MAGNET_COUNT * 5, 30)
     if config.JAVBUS_ENABLED:
         try:
-            jb = await javbus_client.search_magnets(code, config.MAGNET_COUNT)
+            jb = await javbus_client.search_magnets(code, pool)
         except Exception as e:
             log.warning("magnets: javbus failed for %s: %s", code, e)
             jb = []
         if jb:
-            return jb
+            return _sort_magnets(jb)[:config.MAGNET_COUNT]
     if not javdb_movie_id:
         try:
             movie = await jdb.search_movie(code)
@@ -374,14 +388,15 @@ async def _get_magnets(code: str, javdb_movie_id: str | None = None) -> list[dic
             javdb_movie_id = None
     if javdb_movie_id:
         try:
-            mags = await jdb.get_magnets(javdb_movie_id, config.MAGNET_COUNT)
+            mags = await jdb.get_magnets(javdb_movie_id, pool)
         except jdb.JavDBError as e:
             log.warning("magnets: javdb failed for %s (%s), trying sukebei", code, e.kind)
             mags = []
         if mags:
-            return mags
+            return _sort_magnets(mags)[:config.MAGNET_COUNT]
     try:
-        return await sukebei_client.search_magnets(code, config.MAGNET_COUNT)
+        return _sort_magnets(
+            await sukebei_client.search_magnets(code, pool))[:config.MAGNET_COUNT]
     except Exception as e:
         log.warning("magnets: sukebei failed for %s: %s", code, e)
         return []
