@@ -784,7 +784,7 @@ async def handle_request(msg, code: str, user_id: int, username: str, app: Appli
                 f"🚫 你今天求片已达上限（{label} {daily}次/天），明天再来吧！",
                 parse_mode=ParseMode.HTML)
             return
-        free = n < config.REQ_FREE_DAILY
+        free = n < (config.REQ_FREE_DAILY_WHITELIST if wl else config.REQ_FREE_DAILY)
         if not free:
             bullets = int((buser or {}).get("iv") or 0)
             if bullets < cost:
@@ -855,7 +855,7 @@ async def handle_request(msg, code: str, user_id: int, username: str, app: Appli
                     if n2 >= daily:
                         limit_hit = (daily, label)
                     else:
-                        free_now = n2 < config.REQ_FREE_DAILY
+                        free_now = n2 < (config.REQ_FREE_DAILY_WHITELIST if rule[0] else config.REQ_FREE_DAILY)
                 if limit_hit is None:
                     # 4) 先入库（插入失败直接报，子弹还没扣）
                     actual_cost = cost if (rule and not free_now) else 0
@@ -934,7 +934,7 @@ async def handle_request(msg, code: str, user_id: int, username: str, app: Appli
 def _request_rules_text() -> str:
     return (
         "📜 <b>求片规则</b>\n"
-        f"· 每天前 {config.REQ_FREE_DAILY} 次免费\n"
+        f"· 每天免费：普通前 {config.REQ_FREE_DAILY} 次，白名单前 {config.REQ_FREE_DAILY_WHITELIST} 次\n"
         f"· 之后：普通用户每次 {config.REQ_COST_NORMAL} 子弹，白名单每次 {config.REQ_COST_WHITELIST} 子弹\n"
         f"· 每日上限：普通 {config.REQ_DAILY_NORMAL} 次，白名单 {config.REQ_DAILY_WHITELIST} 次\n"
         "· 求片前需绑定步兵营地 Emby 账号\n"
@@ -974,7 +974,8 @@ async def _build_start_panel(user_id: int, first_name: str) -> tuple[str, Inline
             emby_line = "📺 Emby 账号 | ⚠️ 用户系统连不上"
             bullets = 0
             ident = "普通用户"
-        free_left = max(0, config.REQ_FREE_DAILY - db.count_user_today(user_id))
+        free_daily = config.REQ_FREE_DAILY_WHITELIST if ident == "白名单" else config.REQ_FREE_DAILY
+        free_left = max(0, free_daily - db.count_user_today(user_id))
         text = (
             f"▎欢迎来到求片面板！{name}\n\n"
             f"· 🆔 TG ID | <code>{user_id}</code>\n"

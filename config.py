@@ -32,7 +32,8 @@ class Config:
     REQ_COST_NORMAL: int = int(_get("REQ_COST_NORMAL", "20") or 20)
     REQ_DAILY_WHITELIST: int = int(_get("REQ_DAILY_WHITELIST", "20") or 20)
     REQ_COST_WHITELIST: int = int(_get("REQ_COST_WHITELIST", "10") or 10)
-    REQ_FREE_DAILY: int = int(_get("REQ_FREE_DAILY", "2") or 2)  # 每天前 N 次免费
+    REQ_FREE_DAILY: int = int(_get("REQ_FREE_DAILY", "2") or 2)  # 普通用户每天前 N 次免费
+    REQ_FREE_DAILY_WHITELIST: int = int(_get("REQ_FREE_DAILY_WHITELIST", "4") or 4)  # 白名单每天前 N 次免费
 
     # bb_boss 用户系统（Emby 账号校验 + 子弹扣费）
     BBOSS_API_URL: str = _get("BBOSS_API_URL")  # 必填，在 .env 里配，不写死服务器地址
