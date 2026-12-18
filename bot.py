@@ -1798,9 +1798,10 @@ def _retry_due(req: dict, now: float) -> bool:
 async def retry_pending_once(app: Application, force: bool = False) -> dict:
     """跑一轮 pending 重试，返回 {checked, found, still, skipped}。"""
     global _pending_retry_running
-    stats = {"checked": 0, "found": 0, "still": 0, "skipped": 0}
+    stats = {"checked": 0, "found": 0, "still": 0, "skipped": 0, "busy": False}
     if _pending_retry_running:
         log.info("pending retry deferred: another round is running")
+        stats["busy"] = True
         return stats
     if not config.AUTO_DOWNLOAD:
         return stats
@@ -1888,6 +1889,9 @@ async def cmd_retry_pending(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     msg = await update.message.reply_text("🔍 正在重试全部 pending 求片找磁力…")
     stats = await retry_pending_once(ctx.application, force=True)
+    if stats.get("busy"):
+        await msg.edit_text("⏳ 上一轮 pending 重试还在跑，等它跑完再试。")
+        return
     await msg.edit_text(
         f"✅ pending 重试完成：查 {stats['checked']} 部，"
         f"找到磁力/已入库 {stats['found']} 部，仍无磁力 {stats['still']} 部，"
