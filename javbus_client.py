@@ -447,3 +447,12 @@ async def get_detail(code: str) -> dict | None:
     except Exception as e:
         log.warning("javbus get_detail failed for %s: %s", code, e)
         return None
+
+
+def fetch_cover(url: str) -> bytes:
+    """下载 JavBus 图床的封面图（需要 dv cookie + Referer，否则 403）。"""
+    base = (config.JAVBUS_BASE_URL or "https://www.javbus.com").rstrip("/")
+    opener, _ = _ensure_verified()
+    req = urllib.request.Request(url, headers={"User-Agent": _UA, "Referer": base + "/"})
+    with opener.open(req, timeout=30) as resp:
+        return resp.read()

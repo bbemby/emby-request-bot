@@ -343,8 +343,8 @@ async def _get_detail(code: str) -> tuple[dict | None, str | None, bool]:
                     d["title_zh"] = zh["title_zh"]
                 if zh.get("plot_zh"):
                     d["summary_zh"] = zh["plot_zh"]
-                elif zh.get("plot_jp"):
-                    d["summary_zh"] = zh["plot_jp"]
+                elif zh.get("plot_jp") and not d.get("summary"):
+                    d["summary"] = zh["plot_jp"]
                 if not d.get("title") and zh.get("title_jp"):
                     d["title"] = zh["title_jp"]
             return d, "javbus", javdb_broken
@@ -415,9 +415,12 @@ async def _download_cover(movie_number: str, cover_url: str, direct: bool = Fals
     if direct:
         try:
             def _fetch_direct():
-                req = urllib.request.Request(cover_url, headers={"User-Agent": "Mozilla/5.0"})
-                with urllib.request.urlopen(req, timeout=30) as resp:
-                    data = resp.read()
+                if "javbus.com" in cover_url:
+                    data = javbus_client.fetch_cover(cover_url)
+                else:
+                    req = urllib.request.Request(cover_url, headers={"User-Agent": "Mozilla/5.0"})
+                    with urllib.request.urlopen(req, timeout=30) as resp:
+                        data = resp.read()
                 if len(data) < 1024:
                     return None
                 tmpdir = tempfile.mkdtemp(prefix="avcover_")
