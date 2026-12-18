@@ -73,6 +73,7 @@ WantedBy=multi-user.target
 | `JAVBUS_COOKIE_FILE` | 可选：JavBus `dv` cookie 持久化文件 |
 | `JAVBUS_DV_COOKIE` | 可选：直接给 `dv` cookie（如 `1`），跳过答题 |
 | `JAVBUS_QUIZ_FILE` | 可选：额外题库 JSON `{"题目关键词": "正确选项文本"}` |
+| `JAVTXT_ENABLED` | 是否用 javtxt 补中文标题/简介，默认 true |
 
 ## 🔔 Emby Webhook（即时入库通知）
 
@@ -88,7 +89,8 @@ WantedBy=multi-user.target
 
 - **求片去重**：同一番号未完结只保留一条；已在 Emby 的直接提示"已在库"
 - **离线下载**：最优磁力（中字优先）加入 PikPak 云端，多个磁力依次重试；本地不落视频文件
-- **磁力源顺序**：**JavBus 优先**（自动答驾考题拿 `dv` cookie，内置 20 题题库，可配 `JAVBUS_QUIZ_FILE` / `JAVBUS_DV_COOKIE`）→ JavDB → sukebei RSS；JavDB 挂了（token 失效/502）或没找到时，详情自动走 123av（中文标题/封面直链/简介），磁力仍按 JavBus → JavDB → sukebei
+- **详情源顺序**：**JavBus 详情**（日文标题/日期/时长/导演/片商/系列/类别/女优/封面/样品图）+ **javtxt 中文补全**（中文标题/简介，可 `JAVTXT_ENABLED=false` 关）→ 123av（中文标题/封面/简介）→ JavDB 兜底
+- **磁力源顺序**：**JavBus 优先**（自动答驾考题拿 `dv` cookie，内置 20 题题库，可配 `JAVBUS_QUIZ_FILE` / `JAVBUS_DV_COOKIE`）→ JavDB → sukebei RSS；JavDB 只在 JavBus 都拿不到时才用
 - **封面**：JavDB 图床图片加密，用 `javdb assets download` 解密后 `has_spoiler=True` 发送；TG file_id 缓存复用
 - **入库检查**：`GET /emby/Items?SearchTerm=<番号>`，标题命中才算数
 - **数据**：SQLite 单文件，求片状态机 pending → pikpak_queued → pikpak_done → fulfilled

@@ -285,14 +285,13 @@ def _parse_magnet_rows(body: str) -> list[dict]:
     return out
 
 
-def _search_sync(code: str, top_n: int) -> list[dict]:
-    base = (config.JAVBUS_BASE_URL or "https://www.javbus.com").rstrip("/")
-    opener, _ = _ensure_verified()
+def _find_detail_url(opener, base: str, code: str) -> str:
+    """搜索页 → 详情页 URL（按番号精确匹配，否则取第一条）。找不到返回空串。"""
     try:
         _, body = _get(opener, f"{base}/search/{urllib.parse.quote(code)}", referer=base + "/")
     except Exception as e:
         log.warning("javbus search failed for %s: %s", code, e)
-        return []
+        return ""
     detail_url = ""
     target = _norm(code)
     for m in _MOVIE_BOX_RE.finditer(body):
@@ -305,6 +304,13 @@ def _search_sync(code: str, top_n: int) -> list[dict]:
         if _norm(slug) == target:
             detail_url = href
             break
+    return detail_url
+
+
+def _search_sync(code: str, top_n: int) -> list[dict]:
+    base = (config.JAVBUS_BASE_URL or "https://www.javbus.com").rstrip("/")
+    opener, _ = _ensure_verified()
+    detail_url = _find_detail_url(opener, base, code)
     if not detail_url:
         return []
     try:
@@ -341,3 +347,103 @@ async def search_magnets(code: str, top_n: int = 3) -> list[dict]:
     except Exception as e:
         log.warning("javbus search_magnets failed for %s: %s", code, e)
         return []
+
+
+# ---- 详情（元数据） ---------------------------------------------------------
+
+_HEADER_RE = re.compile(r'<span class="header">([^<]+):</span>\s*([^<]+)')
+_GENRE_RE = re.compile(r'<span class="genre">\s*<label>.*?<a[^>]*>([^<]+)</a>', re.S)
+_ACTRESS_RE = re.compile(r'<a class="avatar-box"[^>]*>.*?<span>([^<]+)</span>', re.S)
+_SAMPLE_RE = re.compile(r'<a class="sample-box" href="([^"]+)"')
+_H3_RE = re.compile(r"<h3>(.*?)</h3>", re.S)
+_TITLE_TAG_RE = re.compile(r"<title>(.*?)</title>", re.S)
+
+
+def _parse_detail_page(page: str, code: str, base: str) -> dict | None:
+    title = ""
+    m = _H3_RE.search(page)
+    if m:
+        title = _strip_tags(m.group(1))
+        title = re.sub(r"^\s*[A-Za-z0-9_-]+\s+", "", title).strip()
+    if not title:
+        m = _TITLE_TAG_RE.search(page)
+        if m:
+            title = _strip_tags(m.group(1))
+            title = re.sub(r"\s*-\s*JavBus\s*$", "", title).strip()
+    if not title:
+        return None
+    def _header_value(*labels: str) -> str:
+        for label in labels:
+            m = re.search(r'<span class="header">' + re.escape(label) + r':</span>\s*(.*?)</p>', page, re.S)
+            if not m:
+                continue
+            raw = m.group(1)
+            a = re.search(r"<a[^>]*>(.*?)</a>", raw, re.S)
+            val = _strip_tags(a.group(1) if a else raw)
+            if val:
+                return val
+        return ""
+
+    date = _header_value("發行日期", "发行日期")
+    dur_txt = _header_value("長度", "长度")
+    dm = re.search(r"(\d+)", dur_txt)
+    duration = int(dm.group(1)) if dm else None
+    director = _header_value("導演", "导演")
+    maker = _header_value("製作商", "制作商")
+    label = _header_value("發行商", "发行商")
+    series = _header_value("系列")
+    genres = [html.unescape(g).strip() for g in _GENRE_RE.findall(page) if g.strip()]
+    actresses = [html.unescape(a).strip() for a in _ACTRESS_RE.findall(page) if a.strip()]
+    cover = ""
+    im = _IMG_RE.search(page)
+    if im:
+        cover = im.group(1)
+        if cover.startswith("/"):
+            cover = base + cover
+    if not cover:
+        cm = re.search(r'<img[^>]+src="(/pics/cover/[^"]+)"', page)
+        if cm:
+            cover = base + cm.group(1)
+    samples = [html.unescape(u) for u in _SAMPLE_RE.findall(page)]
+    return {
+        "id": code.lower(),
+        "number": code.upper(),
+        "title": title,
+        "cover_url": cover,
+        "summary": "",
+        "tags": [{"name": g} for g in genres],
+        "maker_name": maker,
+        "label_name": label,
+        "series_name": series,
+        "director": director,
+        "release_date": date,
+        "duration": duration,
+        "actors": [{"name": a} for a in actresses],
+        "samples": samples,
+        "source": "javbus",
+    }
+
+
+def _detail_sync(code: str) -> dict | None:
+    base = (config.JAVBUS_BASE_URL or "https://www.javbus.com").rstrip("/")
+    opener, _ = _ensure_verified()
+    detail_url = _find_detail_url(opener, base, code)
+    if not detail_url:
+        return None
+    try:
+        _, page = _get(opener, detail_url, referer=base + "/")
+    except Exception as e:
+        log.warning("javbus detail page failed for %s: %s", code, e)
+        return None
+    return _parse_detail_page(page, code, base)
+
+
+async def get_detail(code: str) -> dict | None:
+    """按番号取 JavBus 详情（日文标题/日期/时长/导演/片商/系列/类别/女优/封面/样品图）。"""
+    if not getattr(config, "JAVBUS_ENABLED", True):
+        return None
+    try:
+        return await asyncio.to_thread(_detail_sync, code.strip().upper())
+    except Exception as e:
+        log.warning("javbus get_detail failed for %s: %s", code, e)
+        return None

@@ -69,6 +69,7 @@ import javdb_client as jdb
 import av123_client
 import sukebei_client
 import javbus_client
+import javtxt_client
 from config import config
 from translator import translate
 
@@ -220,7 +221,7 @@ async def _alert_javdb_down(bot, kind: str):
 # ---------- 搜番展示（复用 javdb-ss 逻辑） ----------
 def build_caption(d: dict) -> str:
     number = _esc(d.get("number"))
-    title_cn = _esc(translate(d.get("title") or "", src="ja"))
+    title_cn = _esc(d.get("title_zh") or translate(d.get("title") or "", src="ja"))
     score = d.get("score")
     date = _esc(d.get("release_date"))
     dur = d.get("duration")
@@ -244,11 +245,12 @@ def build_caption(d: dict) -> str:
 
 def build_detail(d: dict, magnets: list[dict]) -> str:
     parts: list[str] = []
-    summary = (d.get("summary") or "").strip()
+    summary = (d.get("summary_zh") or d.get("summary") or "").strip()
     if summary:
-        parts.append(f"📝 <b>简介</b>\n{_esc(translate(summary, src='ja'))}\n")
+        summary_out = summary if d.get("summary_zh") else translate(summary, src="ja")
+        parts.append(f"📝 <b>简介</b>\n{_esc(summary_out)}\n")
     else:
-        title_cn = translate(d.get("title") or "", src="ja")
+        title_cn = d.get("title_zh") or translate(d.get("title") or "", src="ja")
         if title_cn:
             parts.append(f"📝 <b>标题翻译</b>\n{_esc(title_cn)}\n")
     tags = [_esc(t.get("name")) for t in (d.get("tags") or []) if t.get("name")]
@@ -272,9 +274,11 @@ def build_detail(d: dict, magnets: list[dict]) -> str:
             parts.append(f"\n{i}️⃣ <b>{name}</b>{flag}\n📦 {size}\n<code>{_esc(link)}</code>")
     else:
         parts.append("\n🧲 暂无磁力")
-    if d.get("source") == "123av":
+    if d.get("source") == "javbus":
+        parts.append(f'\n🔗 <a href="https://www.javbus.com/{_esc(d.get("number"))}">JavBus 详情页</a>')
+    elif d.get("source") == "123av":
         parts.append(f'\n🔗 <a href="https://123av.com/cn/v/{_esc(d.get("id"))}">123AV 详情页</a>'
-                     f'\n<i>ℹ️ JavDB 暂不可用，本次为备用源（123AV + JavBus/sukebei）结果</i>')
+                     f'\n<i>ℹ️ 本次为备用源（123AV + JavBus/sukebei）结果</i>')
     else:
         parts.append(f'\n🔗 <a href="https://javdb.com/v/{_esc(d.get("id"))}">JavDB 详情页</a>')
     return "\n".join(parts)
@@ -294,6 +298,13 @@ async def _get_magnets(code: str, javdb_movie_id: str | None = None) -> list[dic
             jb = []
         if jb:
             return jb
+    if not javdb_movie_id:
+        try:
+            movie = await jdb.search_movie(code)
+            javdb_movie_id = (movie or {}).get("id")
+        except jdb.JavDBError as e:
+            log.warning("magnets: javdb search failed for %s (%s)", code, e.kind)
+            javdb_movie_id = None
     if javdb_movie_id:
         try:
             mags = await jdb.get_magnets(javdb_movie_id, config.MAGNET_COUNT)
@@ -309,58 +320,86 @@ async def _get_magnets(code: str, javdb_movie_id: str | None = None) -> list[dic
         return []
 
 
-async def fetch_movie(code: str) -> dict | None:
-    """取影片详情 + 磁力（带缓存），JavDB 挂了或没找到时走备用源。
+async def _get_detail(code: str) -> tuple[dict | None, str | None, bool]:
+    """详情获取：JavBus（+ javtxt 中文补全）→ 123av → JavDB 兜底。
 
-    详情主路 JavDB、备用路 123av；磁力优先 JavBus → JavDB → sukebei。
-    返回 {"detail": ..., "magnets": [...],
-    "source": "javdb" | "fallback"}；两路都无结果时：
-    JavDB 本身报错 → 仍抛 JavDBError（调用方报"源挂了"，别报成"没找到"）；
-    JavDB 明确返回没找到 → 返回 None（真没找到）。
+    返回 (detail, source, javdb_broken)。
+    """
+    javdb_broken = False
+    if config.JAVBUS_ENABLED:
+        try:
+            d = await javbus_client.get_detail(code)
+        except Exception as e:
+            log.warning("detail: javbus failed for %s: %s", code, e)
+            d = None
+        if d:
+            try:
+                zh = await javtxt_client.lookup_async(code)
+            except Exception as e:
+                log.warning("detail: javtxt failed for %s: %s", code, e)
+                zh = None
+            if zh:
+                if zh.get("title_zh"):
+                    d["title_zh"] = zh["title_zh"]
+                if zh.get("plot_zh"):
+                    d["summary_zh"] = zh["plot_zh"]
+                elif zh.get("plot_jp"):
+                    d["summary_zh"] = zh["plot_jp"]
+                if not d.get("title") and zh.get("title_jp"):
+                    d["title"] = zh["title_jp"]
+            return d, "javbus", javdb_broken
+    try:
+        d = await av123_client.get_detail(code)
+    except Exception as e:
+        log.warning("detail: 123av failed for %s: %s", code, e)
+        d = None
+    if d:
+        return d, "fallback", javdb_broken
+    # JavDB 兜底
+    try:
+        movie = await jdb.search_movie(code)
+    except jdb.JavDBError as e:
+        javdb_broken = True
+        log.warning("detail: javdb search failed for %s (%s)", code, e.kind)
+        movie = None
+    if movie:
+        try:
+            detail = await jdb.get_detail(movie["id"])
+        except jdb.JavDBError:
+            log.warning("detail: second get_detail failed for %s, using search result", code)
+            detail = None
+        detail = detail or movie
+        return detail, "javdb", javdb_broken
+    return None, None, javdb_broken
+
+
+async def fetch_movie(code: str) -> dict | None:
+    """取影片详情 + 磁力（带缓存）。
+
+    详情：JavBus（+ javtxt 中文）→ 123av → JavDB 兜底。
+    磁力：JavBus → JavDB → sukebei。
+    返回 {"detail": ..., "magnets": [...], "source": "javbus" | "fallback" | "javdb"}。
     """
     key = code.strip().upper()
     hit = _cache_get(key)
     if hit:
         return hit
-    movie = None
-    javdb_broken = False
-    try:
-        movie = await jdb.search_movie(key)
-    except jdb.JavDBError as e:
-        # JavDB 挂了：走备用源，不直接判死刑
-        javdb_broken = True
-        log.warning("fetch_movie: javdb search failed for %s (%s), trying fallback",
-                    key, e.kind)
-    detail = None
-    magnets: list[dict] = []
-    if movie:
-        try:
-            detail = await jdb.get_detail(movie["id"])
-        except jdb.JavDBError:
-            # 兜底路径里 movie 本身就是 detail，二次 get_detail 失败就直接用它，
-            # 别让整个 fetch 失败（新6）
-            log.warning("fetch_movie: second get_detail failed for %s, using search result", key)
-            detail = None
-        detail = detail or movie
-        # 磁力优先走 JavBus，其次 JavDB，再其次 sukebei
-        magnets = await _get_magnets(key, movie["id"])
-        result = {"detail": detail, "magnets": magnets, "source": "javdb"}
-    else:
-        # JavDB 没找到或挂了：123av 拿详情 + JavBus/JavDB/sukebei 拿磁力
-        detail = await av123_client.get_detail(key)
-        magnets = await _get_magnets(key)
-        if not detail:
-            if magnets and javdb_broken:
-                # 123av 没详情但 sukebei 有磁力：合成最小详情先让求片能走
-                detail = {"id": key.lower(), "number": key, "title": key,
-                          "cover_url": "", "summary": "", "tags": [],
-                          "maker_name": "", "source": "123av"}
-            elif javdb_broken:
-                # JavDB 挂了且备用源也没结果：无法确认是真没找到还是源全挂，按源故障报
-                raise jdb.JavDBError("unavailable", "javdb 与备用源均无结果")
-            else:
-                return None
-        result = {"detail": detail, "magnets": magnets, "source": "fallback"}
+
+    detail, source, javdb_broken = await _get_detail(key)
+    magnets = await _get_magnets(key)
+
+    if not detail:
+        if magnets:
+            # 详情全挂但有磁力：合成最小详情先让求片能走
+            detail = {"id": key.lower(), "number": key, "title": key,
+                      "cover_url": "", "summary": "", "tags": [],
+                      "maker_name": "", "source": "123av"}
+            source = "fallback"
+        elif javdb_broken:
+            raise jdb.JavDBError("unavailable", "javdb 与备用源均无结果")
+        else:
+            return None
+    result = {"detail": detail, "magnets": magnets, "source": source or "fallback"}
     _cache_set(key, result)
     return result
 
@@ -369,7 +408,7 @@ async def _download_cover(movie_number: str, cover_url: str, direct: bool = Fals
     """下载封面到临时目录，返回文件路径；失败返回 None。
 
     direct=False（默认）：JavDB 封面是加密图，走 javdb assets list/download 解密。
-    direct=True：备用源（123av）封面是直链 JPEG，直接下载，不走 javdb。
+    direct=True：非 JavDB 源（javbus / 123av）封面是直链 JPEG，直接下载，不走 javdb。
     """
     if not cover_url or not movie_number:
         return None
@@ -448,7 +487,7 @@ async def send_result(msg, code: str):
     await thinking.delete()
     cover = d.get("cover_url")
     cover_path = await _download_cover(d.get("number") or "", cover,
-                                       direct=result.get("source") == "fallback") if cover else None
+                                       direct=result.get("source") != "javdb") if cover else None
     cover_dir = os.path.dirname(cover_path) if cover_path else None
     if cover_path:
         caption = await asyncio.get_running_loop().run_in_executor(_sync_executor, build_caption, d)
@@ -745,7 +784,7 @@ async def handle_request(msg, code: str, user_id: int, username: str, app: Appli
     # 5) 封面（群通知只发一条：等 PikPak 结果出来由 worker 统一发）
     cover = d.get("cover_url")
     cover_path = await _download_cover(code, cover,
-                                       direct=result.get("source") == "fallback") if cover else None
+                                       direct=result.get("source") != "javdb") if cover else None
 
     await thinking.edit_text(
         f"📩 求片 <code>{_esc(code)}</code> 已登记（#{rid}）{cost_info}，入库后会通知你！",

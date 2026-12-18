@@ -46,6 +46,7 @@ class Config:
     JAVBUS_COOKIE_FILE: str = _get("JAVBUS_COOKIE_FILE", "")   # 可选：dv cookie 持久化文件
     JAVBUS_QUIZ_FILE: str = _get("JAVBUS_QUIZ_FILE", "")       # 可选：额外题库 JSON
     JAVBUS_DV_COOKIE: str = _get("JAVBUS_DV_COOKIE", "")       # 可选：直接给 dv cookie（如 1）
+    JAVTXT_ENABLED: bool = _get("JAVTXT_ENABLED", "true").lower() not in ("0", "false", "no")  # javtxt 中文标题/简介补全
 
     # 求片后自动下载（中文优先的最优磁力），默认开
     AUTO_DOWNLOAD: bool = _get("AUTO_DOWNLOAD", "true").lower() not in ("0", "false", "no")
