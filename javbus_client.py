@@ -21,6 +21,7 @@ import urllib.request
 import http.cookiejar
 
 from config import config
+import netutil
 
 log = logging.getLogger(__name__)
 
@@ -71,7 +72,7 @@ _HASH_RE = re.compile(r"magnet:\?xt=urn:btih:([0-9a-fA-F]{32,40})")
 _SIZE_RE = re.compile(r"^\s*([\d.]+)\s*([KMGT]?)B\s*$", re.I)
 
 _lock = threading.Lock()
-_state = {"dv": "", "verified": False}
+_state = {"dv": "", "verified": False, "force_solve": False}
 
 
 def _norm(s: str) -> str:
@@ -156,8 +157,10 @@ def _save_cookie_file(value: str) -> None:
         d = os.path.dirname(path)
         if d:
             os.makedirs(d, exist_ok=True)
-        with open(path, "w", encoding="utf-8") as f:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(value or "1")
+        os.chmod(path, 0o600)
     except OSError as e:
         log.warning("javbus save cookie file %s: %s", path, e)
 
@@ -186,16 +189,32 @@ def _get(opener, url: str, referer: str = "", data: bytes | None = None, timeout
     req = urllib.request.Request(url, data=data, headers=headers,
                                  method="POST" if data is not None else "GET")
     with opener.open(req, timeout=timeout) as resp:
-        return resp.status, resp.read().decode("utf-8", errors="replace")
+        return resp.status, netutil.read_capped(resp).decode("utf-8", errors="replace")
 
 
-def _solve_quiz(opener, cj, base: str) -> bool:
+def _looks_like_verify_page(body: str) -> bool:
+    return "driver-verify" in (body or "")[:20000]
+
+
+def _invalidate_verified() -> None:
+    """dv cookie 疑似失效时清状态，下次查询重新答题（只清一次，避免反复答题）。"""
+    with _lock:
+        if _state["verified"]:
+            _state["dv"], _state["verified"] = "", False
+            _state["force_solve"] = True  # 别再从配置/文件读回失效的旧 cookie
+            log.warning("javbus: dv cookie suspected invalid, will re-verify next time")
+
+
+def _solve_quiz(opener, cj, base: str, deadline: float = 0) -> bool:
     verify_url = f"{base}/doc/driver-verify?referer=" + urllib.parse.quote(base + "/", safe="")
     _get(opener, verify_url)
     _get(opener, verify_url, data=urllib.parse.urlencode({"Submit": "確認"}).encode())
     overrides = _load_quiz_overrides()
     quiz_url = f"{base}/doc/driver-verify.php?referer=" + urllib.parse.quote(base + "/", safe="")
     for _ in range(4):
+        if deadline and time.time() > deadline:
+            log.warning("javbus quiz deadline exceeded")
+            return False
         try:
             _, body = _get(opener, verify_url)
         except Exception as e:
@@ -226,33 +245,53 @@ def _solve_quiz(opener, cj, base: str) -> bool:
     return False
 
 
+_solve_lock = threading.Lock()
+
+
 def _ensure_verified() -> tuple:
-    """返回 (opener, cj)。没有 dv cookie 就自动答题拿一个。"""
+    """返回 (opener, cj)。没有 dv cookie 就自动答题拿一个。
+
+    答题在独立锁内串行（防并发重复答题），但不占 _state 锁；
+    已验证的查询不被答题阻塞。答题有总时限，超时放弃本轮。
+    """
     with _lock:
         if _state["verified"] and _state["dv"]:
-            opener, cj = _build_opener(_state["dv"])
-            return opener, cj
-        base = (config.JAVBUS_BASE_URL or "https://www.javbus.com").rstrip("/")
-        dv = (config.JAVBUS_DV_COOKIE or "").strip()
-        if not dv:
-            dv = _load_cookie_file()
-        opener, cj = _build_opener(dv)
-        if dv:
+            return _build_opener(_state["dv"])
+    base = (config.JAVBUS_BASE_URL or "https://www.javbus.com").rstrip("/")
+    with _lock:
+        force = _state.get("force_solve")
+    dv = "" if force else ((config.JAVBUS_DV_COOKIE or "").strip() or _load_cookie_file())
+    if dv:
+        with _lock:
             _state["dv"], _state["verified"] = dv, True
-            return opener, cj
-        if _solve_quiz(opener, cj, base):
+        return _build_opener(dv)
+    with _solve_lock:
+        # 等锁期间可能已有别的线程答完
+        with _lock:
+            if _state["verified"] and _state["dv"]:
+                return _build_opener(_state["dv"])
+        opener, cj = _build_opener("")
+        deadline = time.time() + 90
+        if _solve_quiz(opener, cj, base, deadline=deadline):
             dv = _cookie_value(cj, "dv")
-            _state["dv"], _state["verified"] = dv, True
+            with _lock:
+                _state["dv"], _state["verified"] = dv, True
+                _state["force_solve"] = False
             _save_cookie_file(dv)
             return opener, cj
-        raise RuntimeError("javbus: failed to pass driver verification")
+    raise RuntimeError("javbus: failed to pass driver verification")
 
 
 def _parse_size_mb(text: str) -> float:
     m = _SIZE_RE.match((text or "").strip())
     if not m:
         return 0.0
-    return float(m.group(1)) * {"K": 1 / 1024, "M": 1, "G": 1024, "T": 1048576}[m.group(2).upper()]
+    try:
+        value = float(m.group(1))
+    except ValueError:
+        return 0.0
+    return value * {"": 1 / 1048576, "K": 1 / 1024, "M": 1,
+                    "G": 1024, "T": 1048576}.get(m.group(2).upper(), 0.0)
 
 
 def _parse_magnet_rows(body: str) -> list[dict]:
@@ -286,25 +325,25 @@ def _parse_magnet_rows(body: str) -> list[dict]:
 
 
 def _find_detail_url(opener, base: str, code: str) -> str:
-    """搜索页 → 详情页 URL（按番号精确匹配，否则取第一条）。找不到返回空串。"""
+    """搜索页 → 详情页 URL（只认番号精确匹配）。找不到返回空串。"""
     try:
         _, body = _get(opener, f"{base}/search/{urllib.parse.quote(code)}", referer=base + "/")
     except Exception as e:
         log.warning("javbus search failed for %s: %s", code, e)
         return ""
-    detail_url = ""
+    if _looks_like_verify_page(body):
+        _invalidate_verified()
+        return ""
     target = _norm(code)
     for m in _MOVIE_BOX_RE.finditer(body):
         href = html.unescape(m.group(1))
         if href.startswith("/"):
             href = base + href
-        if not detail_url:
-            detail_url = href
         slug = href.rstrip("/").rsplit("/", 1)[-1]
         if _norm(slug) == target:
-            detail_url = href
-            break
-    return detail_url
+            return href
+    # 无精确匹配就返回空走下一源，绝不拿第一条凑数（会下错片）
+    return ""
 
 
 def _search_sync(code: str, top_n: int) -> list[dict]:
@@ -325,7 +364,8 @@ def _search_sync(code: str, top_n: int) -> list[dict]:
     gid = gid_m.group(1)
     uc = uc_m.group(1) if uc_m else "0"
     img = img_m.group(1) if img_m else ""
-    ajax = (f"{base}/ajax/uncledatoolsbyajax.php?gid={gid}&lang=zh&img={img}"
+    ajax = (f"{base}/ajax/uncledatoolsbyajax.php?gid={gid}&lang=zh"
+            f"&img={urllib.parse.quote(img, safe='')}"
             f"&uc={uc}&floor={int(time.time() * 1000) % 1000 + 100}")
     try:
         _, mag_body = _get(opener, ajax, referer=detail_url)
@@ -333,6 +373,13 @@ def _search_sync(code: str, top_n: int) -> list[dict]:
         log.warning("javbus magnets ajax failed for %s: %s", code, e)
         return []
     items = _parse_magnet_rows(mag_body)
+    # 单磁力体积上限 30GB：防几十 GB 的 4K/合集版吃 PikPak 配额；
+    # 全部超限时保留最小的一条，不至于无磁力可用
+    capped = [m for m in items if 0 < (m.get("size") or 0) <= 30 * 1024]
+    if capped:
+        items = capped
+    elif items:
+        items = [min(items, key=lambda m: m.get("size") or float("inf"))]
     # 高清优先、其次体积大
     items.sort(key=lambda m: (bool(m.get("hd")), m.get("size") or 0), reverse=True)
     return items[:top_n] if top_n else items
@@ -451,8 +498,13 @@ async def get_detail(code: str) -> dict | None:
 
 def fetch_cover(url: str) -> bytes:
     """下载 JavBus 图床的封面图（需要 dv cookie + Referer，否则 403）。"""
+    if not netutil.cover_url_allowed(url):
+        raise ValueError(f"cover url not allowed: {url[:80]}")
     base = (config.JAVBUS_BASE_URL or "https://www.javbus.com").rstrip("/")
     opener, _ = _ensure_verified()
     req = urllib.request.Request(url, headers={"User-Agent": _UA, "Referer": base + "/"})
     with opener.open(req, timeout=30) as resp:
-        return resp.read()
+        ctype = (resp.headers.get("Content-Type") or "").lower()
+        if ctype and not ctype.startswith("image/"):
+            raise ValueError(f"cover content-type not image: {ctype[:40]}")
+        return netutil.read_capped(resp, netutil.MAX_COVER_BYTES)

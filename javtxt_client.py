@@ -14,6 +14,7 @@ import urllib.parse
 import urllib.request
 
 from config import config
+import netutil
 
 log = logging.getLogger(__name__)
 
@@ -94,10 +95,10 @@ def _fetch(url: str, timeout: int = 20) -> tuple[int, str]:
     })
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.status, resp.read().decode("utf-8", errors="replace")
+            return resp.status, netutil.read_capped(resp).decode("utf-8", errors="replace")
     except urllib.error.HTTPError as e:
         try:
-            body = e.read().decode("utf-8", errors="replace")
+            body = netutil.read_capped(e).decode("utf-8", errors="replace")
         except Exception:
             body = ""
         return e.code, body

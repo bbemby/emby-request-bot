@@ -15,6 +15,8 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 
+import netutil
+
 log = logging.getLogger(__name__)
 
 _RSS = "https://sukebei.nyaa.si/?page=rss&q={query}"
@@ -34,8 +36,12 @@ def _parse_size(s: str) -> float:
     m = re.match(r"([\d.]+)\s*([KMGT])i?B", (s or "").strip(), re.I)
     if not m:
         return 0.0
-    return float(m.group(1)) * {"K": 1 / 1024, "M": 1,
-                                "G": 1024, "T": 1024 * 1024}[m.group(2).upper()]
+    try:
+        value = float(m.group(1))
+    except ValueError:
+        return 0.0
+    return value * {"K": 1 / 1024, "M": 1,
+                    "G": 1024, "T": 1024 * 1024}[m.group(2).upper()]
 
 
 def _fetch_rss(code: str, timeout: int = 30) -> list[dict]:
@@ -43,7 +49,7 @@ def _fetch_rss(code: str, timeout: int = 30) -> list[dict]:
     req = urllib.request.Request(url, headers=_UA)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = resp.read()
+            data = netutil.read_capped(resp)
     except Exception as e:
         log.warning("sukebei rss failed for %s: %s", code, e)
         return []

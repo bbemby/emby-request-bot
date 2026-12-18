@@ -70,6 +70,7 @@ import av123_client
 import sukebei_client
 import javbus_client
 import javtxt_client
+import netutil
 from config import config
 from translator import translate
 
@@ -222,9 +223,9 @@ async def _alert_javdb_down(bot, kind: str):
 def build_caption(d: dict) -> str:
     number = _esc(d.get("number"))
     title_cn = _esc(d.get("title_zh") or translate(d.get("title") or "", src="ja"))
-    score = d.get("score")
+    score = _esc(d.get("score"))
     date = _esc(d.get("release_date"))
-    dur = d.get("duration")
+    dur = _esc(d.get("duration"))
     actors = ", ".join(_esc(a.get("name")) for a in (d.get("actors") or [])[:4])
     lines = [f"🎬 <b>{number}</b>"]
     if title_cn:
@@ -415,12 +416,19 @@ async def _download_cover(movie_number: str, cover_url: str, direct: bool = Fals
     if direct:
         try:
             def _fetch_direct():
-                if "javbus.com" in cover_url:
+                if not netutil.cover_url_allowed(cover_url):
+                    log.warning("cover url not allowed: %s", cover_url[:80])
+                    return None
+                if netutil.is_javbus_cover(cover_url):
                     data = javbus_client.fetch_cover(cover_url)
                 else:
                     req = urllib.request.Request(cover_url, headers={"User-Agent": "Mozilla/5.0"})
                     with urllib.request.urlopen(req, timeout=30) as resp:
-                        data = resp.read()
+                        ctype = (resp.headers.get("Content-Type") or "").lower()
+                        if ctype and not ctype.startswith("image/"):
+                            log.warning("cover content-type not image: %s", ctype[:40])
+                            return None
+                        data = netutil.read_capped(resp, netutil.MAX_COVER_BYTES)
                 if len(data) < 1024:
                     return None
                 tmpdir = tempfile.mkdtemp(prefix="avcover_")
@@ -619,6 +627,23 @@ async def handle_request(msg, code: str, user_id: int, username: str, app: Appli
             parse_mode=ParseMode.HTML)
         return
 
+    # 1.5) 门禁前置：未绑定/被封用户连重复求片分支也不能进
+    # （防未绑定用户触发已有求片的 PikPak 下载、刷同求通知）
+    buser = None
+    if not is_admin(user_id):
+        status0, buser = await asyncio.get_running_loop().run_in_executor(
+            _sync_executor, bbboss_client.get_user, user_id)
+        if status0 == "api_error":
+            await thinking.edit_text("⚠️ 用户系统暂时连不上，稍后再试。",
+                                     parse_mode=ParseMode.HTML)
+            return
+        if status0 == "no_user" or not bbboss_client.can_request(buser):
+            await thinking.edit_text(
+                "❌ 求片需要先绑定步兵营地 Emby 账号且账号未被禁用。\n"
+                "请先去 @bb_boss 完成绑定，再来求片！",
+                parse_mode=ParseMode.HTML)
+            return
+
     # 2) 已有人求过？
     dup = db.find_active_by_code(code)
     if dup:
@@ -629,7 +654,7 @@ async def handle_request(msg, code: str, user_id: int, username: str, app: Appli
             ok, task = await asyncio.get_running_loop().run_in_executor(_sync_executor, pikpak_client.get_task, dup["pikpak_task_id"])
             prog = pikpak_client.task_progress_summary(task) if ok else "查询中…"
             await thinking.edit_text(
-                f"📮 <code>{_esc(code)}</code> 已在 PikPak 离线中（#{rid}）\n{prog}{follow_note}",
+                f"📮 <code>{_esc(code)}</code> 已在 PikPak 离线中（#{rid}）\n{_esc(prog)}{follow_note}",
                 parse_mode=ParseMode.HTML)
             return
         # 正在处理 → 简单提示
@@ -662,19 +687,6 @@ async def handle_request(msg, code: str, user_id: int, username: str, app: Appli
     # 2.5) bb_boss 门禁：Emby 账号 + 每日次数 + 子弹（bot 管理员跳过）
     rule = None  # (是否白名单, 每日上限, 单次费用, 身份名, 是否免费)
     if not is_admin(user_id):
-        loop_bb = asyncio.get_running_loop()
-        status, buser = await loop_bb.run_in_executor(_sync_executor, bbboss_client.get_user, user_id)
-        if status == "api_error":
-            await thinking.edit_text(
-                "⚠️ 用户系统暂时连不上，稍后再试。",
-                parse_mode=ParseMode.HTML)
-            return
-        if status == "no_user" or not bbboss_client.has_emby_account(buser):
-            await thinking.edit_text(
-                "❌ 求片需要先绑定步兵营地 Emby 账号。\n"
-                "请先去 @bb_boss 完成绑定，再来求片！",
-                parse_mode=ParseMode.HTML)
-            return
         wl = bbboss_client.is_whitelist(buser)
         daily = config.REQ_DAILY_WHITELIST if wl else config.REQ_DAILY_NORMAL
         cost = config.REQ_COST_WHITELIST if wl else config.REQ_COST_NORMAL
@@ -754,7 +766,8 @@ async def handle_request(msg, code: str, user_id: int, username: str, app: Appli
                             cost_info = "（今日免费）"
                         else:
                             ok, res = await asyncio.get_running_loop().run_in_executor(
-                                _sync_executor, bbboss_client.deduct_bullets, user_id, cost)
+                                _sync_executor, bbboss_client.deduct_bullets,
+                                user_id, cost, f"req-{rid}-deduct")
                             if not ok:
                                 deduct_error = str(res)
                                 # 扣费失败：删掉刚插的记录，本次求片不受理
@@ -893,6 +906,8 @@ async def panel_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             pass
         return
     if action == "refresh":
+        if _rate_limited(query.from_user.id):
+            return
         user = query.from_user
         text, kb = await _build_start_panel(user.id, user.first_name)
         try:
@@ -1020,12 +1035,15 @@ async def pick_candidate(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not code:
         await query.edit_message_text("已取消。")
         return
+    if not CODE_INPUT_RE.match(code):
+        await query.edit_message_text("番号格式不对。")
+        return
     await send_result(query.message, code)
 
 
 async def inline_search(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     query = (update.inline_query.query or "").strip()
-    if len(query) < 3 or _rate_limited(update.effective_user.id):
+    if not CODE_INPUT_RE.match(query) or _rate_limited(update.effective_user.id):
         return
     try:
         result = await fetch_movie(query)
@@ -1083,7 +1101,7 @@ async def cmd_progress(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                     "PikPak 离线下载失败，如还想要可以重新 /q 求片。")
             lines.append(f"{head} — ❌ 失败：{_esc(task.get('message','')[:60])}")
             continue
-        lines.append(f"{head} — ☁️ {pikpak_client.task_progress_summary(task)}")
+        lines.append(f"{head} — ☁️ {_esc(pikpak_client.task_progress_summary(task))}")
     if manual_rows:
         lines.append("\n🧲 <b>手动磁力（不关联求片）</b>")
         for r in manual_rows:
@@ -1109,7 +1127,7 @@ async def cmd_progress(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                         f"任务：<code>{_esc(task_id)}</code>")
                 lines.append(f"\n<code>{_esc(task_id[:12])}</code> — ❌ 失败")
             else:
-                lines.append(f"\n<code>{_esc(task_id[:12])}</code> — ☁️ {pikpak_client.task_progress_summary(task)}")
+                lines.append(f"\n<code>{_esc(task_id[:12])}</code> — ☁️ {_esc(pikpak_client.task_progress_summary(task))}")
     await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
 
 
@@ -1672,7 +1690,8 @@ async def cmd_cancel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     cost = int(req.get("cost") or 0)
     if req["status"] == "pending" and cost > 0:
         ok, res = await asyncio.get_running_loop().run_in_executor(
-            _sync_executor, bbboss_client.refund_bullets, req["user_id"], cost)
+            _sync_executor, bbboss_client.refund_bullets,
+            req["user_id"], cost, f"req-{rid}-refund")
         if ok:
             refund_note = f"已退 {cost} 子弹（余额 {res}），当日次数已恢复。"
             if admin and req["user_id"] != update.effective_user.id:
@@ -1972,7 +1991,7 @@ async def _start_webhook_server(bot_app: Application):
     aapp = web.Application()
     aapp["bot_app"] = bot_app
     aapp.router.add_post("/emby-webhook", _emby_webhook_handler)
-    runner = web.AppRunner(aapp)
+    runner = web.AppRunner(aapp, access_log=None)  # 关 access log：webhook URL 带 token，不能进 journal
     await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", config.WEBHOOK_PORT).start()
     log.info("emby webhook listening on :%d/emby-webhook", config.WEBHOOK_PORT)

@@ -14,6 +14,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+import netutil
+
 log = logging.getLogger(__name__)
 
 _BASE = "https://123av.com/cn/v/{slug}"
@@ -50,7 +52,7 @@ def _fetch_page(code: str, timeout: int = 30) -> tuple[str, str] | None:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 if resp.status == 404:
                     continue
-                return resp.read().decode("utf-8", errors="ignore"), slug
+                return netutil.read_capped(resp).decode("utf-8", errors="ignore"), slug
         except urllib.error.HTTPError as e:
             if e.code != 404:
                 log.warning("123av fetch failed for %s: HTTP %s", code, e.code)
@@ -65,6 +67,11 @@ def _parse(page: str, code: str, slug: str) -> dict | None:
     if not m:
         return None
     title_raw = html.unescape(m.group(1)).strip()
+    # 标题必须以请求的番号开头（归一化比较），防 slug 猜错拿到别的片
+    head = re.split(r"\s*[—–]\s*|\s+-\s+", title_raw, 1)[0]
+    if re.sub(r"[^0-9A-Za-z]", "", head).upper() != re.sub(r"[^0-9A-Za-z]", "", code).upper():
+        log.warning("123av title code mismatch: want %s got %s", code, head[:40])
+        return None
     title = re.sub(r"^\s*[A-Za-z0-9-]+\s*[—\-–]\s*", "", title_raw)
     title = re.sub(r"\s*[—\-–]\s*123AV\s*$", "", title).strip()
     if not title:

@@ -58,6 +58,11 @@ async def _run(*args: str, timeout: int = 300) -> Optional[Any]:
         )
         stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout)
     except asyncio.TimeoutError:
+        proc.kill()
+        try:
+            await asyncio.wait_for(proc.wait(), 5)
+        except Exception:
+            pass
         raise JavDBError("unavailable", f"javdb {' '.join(args[:2])} 超时")
     except OSError as e:
         raise JavDBError("unavailable", f"javdb 启动失败: {e}")
@@ -99,8 +104,7 @@ async def search_movie(code: str) -> Optional[dict]:
         for m in movies:
             if (m.get("number") or "").upper() == code:
                 return m
-        if movies:
-            return movies[0]
+        # 无精确匹配不拿第一条凑数（会下错片），继续下一步/下一源
     # 3) 兜底：2026-11-10 起 JavDB 服务端拒了 code/search 的匿名 token
     #    （JWTVerificationError: Invalid Signature），登录后 magnets/detail 可用，
     #    所以改走 magnets 按番号取 movie_id，再取 detail 拿完整影片信息。
@@ -146,7 +150,15 @@ async def reverse_search(image_path: str, limit: int = 3) -> list[dict]:
         )
         stdout, _ = await asyncio.wait_for(proc.communicate(), 120)
         data = json.loads(stdout.decode())
-    except (asyncio.TimeoutError, json.JSONDecodeError, OSError) as e:
+    except asyncio.TimeoutError as e:
+        try:
+            proc.kill()
+            await asyncio.wait_for(proc.wait(), 5)
+        except Exception:
+            pass
+        log.warning("reverse search error: %s", e)
+        return []
+    except (json.JSONDecodeError, OSError) as e:
         log.warning("reverse search error: %s", e)
         return []
     matches = (data or {}).get("matches") or []

@@ -7,6 +7,7 @@ import urllib.parse
 import urllib.request
 
 from config import config
+import netutil
 
 log = logging.getLogger(__name__)
 
@@ -55,7 +56,6 @@ def is_in_library(code: str) -> tuple[bool, str]:
     for variant in _code_variants(code):
         try:
             params = urllib.parse.urlencode({
-                "api_key": config.EMBY_API_KEY,
                 "SearchTerm": variant,
                 "Recursive": "true",
                 "IncludeItemTypes": "Movie",
@@ -63,9 +63,12 @@ def is_in_library(code: str) -> tuple[bool, str]:
                 "limit": 5,
             })
             url = f"{config.EMBY_URL}/emby/Items?{params}"
-            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            # api_key 走 X-Emby-Token 头，不进 URL（URL 会落 FYMS/反代日志）
+            req = urllib.request.Request(url, headers={
+                "User-Agent": "Mozilla/5.0",
+                "X-Emby-Token": config.EMBY_API_KEY})
             with urllib.request.urlopen(req, timeout=20) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
+                data = json.loads(netutil.read_capped(resp).decode("utf-8"))
             items = data.get("Items") or []
             # 标题包含任一变体才算命中，避免误杀
             for it in items:

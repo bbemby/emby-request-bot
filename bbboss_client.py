@@ -55,30 +55,37 @@ def get_user(tg_id: int) -> tuple[str, dict | None]:
     return "api_error", None
 
 
-def deduct_bullets(tg_id: int, amount: int) -> tuple[bool, int | str]:
+def _update_credit(tg_id: int, credit: int, idempotency_key: str = "") -> tuple[bool, int | str]:
+    """改子弹余额。带幂等键时网络异常自动重试一次：服务端按 key 去重，
+    已执行过的请求重试只回原结果，不会重复扣/退。"""
+    data = {"tg": str(tg_id), "credit": int(credit)}
+    if idempotency_key:
+        data["idempotency_key"] = idempotency_key
+    attempts = 2 if idempotency_key else 1
+    last_exc = None
+    for _ in range(attempts):
+        try:
+            r = _api("/user/update_credit", method="POST", data=data)
+        except Exception as e:
+            last_exc = e
+            continue
+        if r.get("code") == 200:
+            return True, int((r.get("data") or {}).get("iv", 0))
+        return False, str(r.get("message") or "操作失败")
+    log.warning("bbboss update_credit failed: %s", last_exc)
+    return False, "接口异常"
+
+
+def deduct_bullets(tg_id: int, amount: int,
+                   idempotency_key: str = "") -> tuple[bool, int | str]:
     """扣子弹。amount 为正数。返回 (成功, 新余额 | 错误信息)。"""
-    try:
-        r = _api("/user/update_credit", method="POST",
-                 data={"tg": str(tg_id), "credit": -int(amount)})
-    except Exception as e:
-        log.warning("bbboss deduct failed: %s", e)
-        return False, "接口异常"
-    if r.get("code") == 200:
-        return True, int((r.get("data") or {}).get("iv", 0))
-    return False, str(r.get("message") or "扣费失败")
+    return _update_credit(tg_id, -int(amount), idempotency_key)
 
 
-def refund_bullets(tg_id: int, amount: int) -> tuple[bool, int | str]:
+def refund_bullets(tg_id: int, amount: int,
+                   idempotency_key: str = "") -> tuple[bool, int | str]:
     """退子弹（撤回求片时）。amount 为正数。返回 (成功, 新余额 | 错误信息)。"""
-    try:
-        r = _api("/user/update_credit", method="POST",
-                 data={"tg": str(tg_id), "credit": int(amount)})
-    except Exception as e:
-        log.warning("bbboss refund failed: %s", e)
-        return False, "接口异常"
-    if r.get("code") == 200:
-        return True, int((r.get("data") or {}).get("iv", 0))
-    return False, str(r.get("message") or "退款失败")
+    return _update_credit(tg_id, int(amount), idempotency_key)
 
 
 def is_whitelist(user: dict) -> bool:
@@ -87,3 +94,9 @@ def is_whitelist(user: dict) -> bool:
 
 def has_emby_account(user: dict | None) -> bool:
     return bool(user and user.get("name"))
+
+
+def can_request(user: dict | None) -> bool:
+    """求片门禁：绑定了 Emby 且等级正常（a=白名单 b=正常；
+    c=已禁用含不活跃被封、d=未注册，一律拒绝）。"""
+    return bool(user and user.get("name") and user.get("lv") in ("a", "b"))
