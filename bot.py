@@ -1774,6 +1774,126 @@ async def cmd_done(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"✅ #{rid} 已手动标记入库。")
 
 
+# ---------- pending 定期重试找磁力 ----------
+# 受理时没找到磁力的求片停在 pending。以前只有用户重复 /q 同番号或
+# 管理员 /retry 才会重新找磁力，没人管就永远挂着。现在每
+# PENDING_RETRY_HOURS 小时自动遍历 pending 重找；老记录降频：
+# 7 天内每轮都找，7-30 天每天最多一次，30 天以上每 3 天一次。
+# 不自动删/取消，找不到继续 pending 且不通知用户（防刷屏）。
+# 扣费：受理登记时已按规则扣过（免费的 cost=0），重试找到磁力
+# 不再扣费，避免重复扣。
+_pending_retry_running = False
+
+
+def _retry_due(req: dict, now: float) -> bool:
+    age_days = (now - (req.get("created_at") or now)) / 86400
+    last = req.get("last_retry_at") or 0
+    if age_days <= 7:
+        return True
+    if age_days <= 30:
+        return now - last >= 86400
+    return now - last >= 3 * 86400
+
+
+async def retry_pending_once(app: Application, force: bool = False) -> dict:
+    """跑一轮 pending 重试，返回 {checked, found, still, skipped}。"""
+    global _pending_retry_running
+    stats = {"checked": 0, "found": 0, "still": 0, "skipped": 0}
+    if _pending_retry_running:
+        log.info("pending retry deferred: another round is running")
+        return stats
+    if not config.AUTO_DOWNLOAD:
+        return stats
+    _pending_retry_running = True
+    try:
+        now = time.time()
+        for req in db.list_by_status(("pending",)):
+            rid, code = req["id"], req["code"]
+            if rid in _download_tasks:
+                stats["skipped"] += 1
+                continue
+            if not force and not _retry_due(req, now):
+                stats["skipped"] += 1
+                continue
+            stats["checked"] += 1
+            db.mark_retry(rid)
+            # 已入库就别再下：原子翻 fulfilled + 通知（与入库检查同口径）
+            try:
+                in_lib, _ = await asyncio.get_running_loop().run_in_executor(
+                    _sync_executor, emby_client.is_in_library, code)
+            except Exception:
+                in_lib = False
+            if in_lib:
+                async with _check_lock:
+                    fulfilled = db.try_fulfill(rid)
+                if fulfilled:
+                    stats["found"] += 1
+                    await send_report(app, req, "自动入库报告", "🎊",
+                                      "✅ 状态：已存入媒体库，请刷新观看")
+                    await _notify_followers(
+                        app, req,
+                        f"🎊 你同求的 <code>{_esc(code)}</code> 已入库，"
+                        "请刷新 Emby 观看！")
+                    log.info("pending retry #%d %s already in library", rid, code)
+                continue
+            try:
+                result = await fetch_movie(code)
+            except Exception as e:
+                log.warning("pending retry #%d %s fetch failed: %s", rid, code, e)
+                stats["still"] += 1
+                continue
+            magnets = (result or {}).get("magnets") or []
+            if not magnets:
+                stats["still"] += 1
+                log.info("pending retry #%d %s: still no magnet", rid, code)
+                continue
+            # 找到磁力：同番号锁内复查状态，防与实时 /q、撤回、取消竞态；
+            # 已被撤回/取消/已有下载任务在跑就不重复启动。
+            started = False
+            async with _request_lock(code):
+                cur = db.get_request(rid)
+                if cur and cur["status"] == "pending" and rid not in _download_tasks:
+                    start_download(app, rid, magnets, auto=True,
+                                   notify_chat_id=cur["user_id"])
+                    started = True
+            if started:
+                stats["found"] += 1
+                log.info("pending retry #%d %s: magnet found, queued", rid, code)
+                await _notify_followers(
+                    app, req,
+                    f"🧲 你同求的 <code>{_esc(code)}</code>（#{rid}）已找到磁力，"
+                    "加入 PikPak 离线下载，入库后会通知你。")
+            else:
+                stats["skipped"] += 1
+            await asyncio.sleep(2)  # 别把上游源打太密
+    finally:
+        _pending_retry_running = False
+    log.info("pending retry round done: %s", stats)
+    return stats
+
+
+async def pending_retry_loop(app: Application):
+    await asyncio.sleep(120)  # 启动后等 2 分钟先跑一轮（老 pending 不用再等一周期）
+    while True:
+        try:
+            await retry_pending_once(app)
+        except Exception:
+            log.exception("pending retry loop error")
+        await asyncio.sleep(max(0.5, config.PENDING_RETRY_HOURS) * 3600)
+
+
+async def cmd_retry_pending(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """管理员手动触发一轮 pending 重试：/retry_pending（无视降频）。"""
+    if not is_admin(update.effective_user.id):
+        return
+    msg = await update.message.reply_text("🔍 正在重试全部 pending 求片找磁力…")
+    stats = await retry_pending_once(ctx.application, force=True)
+    await msg.edit_text(
+        f"✅ pending 重试完成：查 {stats['checked']} 部，"
+        f"找到磁力/已入库 {stats['found']} 部，仍无磁力 {stats['still']} 部，"
+        f"跳过 {stats['skipped']} 部。")
+
+
 # ---------- 定时检查入库 ----------
 _check_lock = asyncio.Lock()
 
@@ -2026,6 +2146,7 @@ async def _post_init(app: Application):
         BotCommand("pending", "查看未完结求片"),
         BotCommand("progress", "查看下载进度"),
         BotCommand("retry", "重试下载（id或番号）"),
+        BotCommand("retry_pending", "重试全部pending找磁力"),
         BotCommand("cancel", "取消求片（id或番号）"),
         BotCommand("done", "手动标记入库"),
         BotCommand("stats", "求片统计"),
@@ -2037,6 +2158,7 @@ async def _post_init(app: Application):
     except Exception as e:
         log.warning("set commands failed: %s", e)
     asyncio.create_task(check_library_loop(app))
+    asyncio.create_task(pending_retry_loop(app))
     asyncio.create_task(_start_webhook_server(app))
 
 
@@ -2054,6 +2176,7 @@ def main():
     app.add_handler(CommandHandler("pending", cmd_pending))
     app.add_handler(CommandHandler("progress", cmd_progress))
     app.add_handler(CommandHandler("retry", cmd_retry))
+    app.add_handler(CommandHandler("retry_pending", cmd_retry_pending))
     app.add_handler(CommandHandler("cancel", cmd_cancel))
     app.add_handler(CommandHandler("done", cmd_done))
     app.add_handler(CommandHandler("stats", cmd_stats))

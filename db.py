@@ -63,6 +63,11 @@ def _migrate(c):
         # 实际扣的子弹数（免费/管理员为 0），自助撤回时按此退款；
         # 老记录默认 0，不退（无从知道当时扣了多少）。
         c.execute("ALTER TABLE requests ADD COLUMN cost INTEGER DEFAULT 0")
+    if "last_retry_at" not in cols:
+        # pending 定期重试找磁力：上次重试时间 + 累计次数（老 pending 降频用）
+        c.execute("ALTER TABLE requests ADD COLUMN last_retry_at REAL DEFAULT 0")
+    if "retry_count" not in cols:
+        c.execute("ALTER TABLE requests ADD COLUMN retry_count INTEGER DEFAULT 0")
 
 
 @contextlib.contextmanager
@@ -163,6 +168,15 @@ def try_update_status(rid: int, status: str, allowed_old: tuple, **fields) -> bo
             (*fields.values(), rid, *allowed_old),
         )
         return cur.rowcount > 0
+
+
+def mark_retry(rid: int):
+    """记一次 pending 重试（只更新重试字段，不动状态/updated_at 语义）。"""
+    with _conn() as c:
+        c.execute(
+            "UPDATE requests SET last_retry_at = ?,"
+            " retry_count = COALESCE(retry_count, 0) + 1 WHERE id = ?",
+            (time.time(), rid))
 
 
 def set_cover_file_id(rid: int, file_id: str):

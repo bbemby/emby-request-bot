@@ -24,6 +24,8 @@ class Config:
 
     # 调度
     CHECK_INTERVAL_MIN: int = int(_get("CHECK_INTERVAL_MIN", "30") or 30)
+    # pending（暂无磁力）定期重试找磁力的间隔（小时）
+    PENDING_RETRY_HOURS: float = float(_get("PENDING_RETRY_HOURS", "6") or 6)
 
     # 求片规则（bb_boss 联动）：普通用户每天5次、每次20子弹；白名单每天20次、每次10子弹
     REQ_DAILY_NORMAL: int = int(_get("REQ_DAILY_NORMAL", "5") or 5)

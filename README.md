@@ -69,6 +69,7 @@ WantedBy=multi-user.target
 | `FEEDBACK_GROUP_ID` | 求片反馈群组 id（通知发到这里） |
 | `EMBY_URL` / `EMBY_API_KEY` | Emby 服务器地址和 API Key |
 | `CHECK_INTERVAL_MIN` | 入库检查间隔（分钟），默认 30 |
+| `PENDING_RETRY_HOURS` | pending（暂无磁力）重试找磁力间隔（小时），默认 6；老记录自动降频 |
 | `JAVBUS_ENABLED` | 是否启用 JavBus 磁力备用源，默认 true |
 | `JAVBUS_COOKIE_FILE` | 可选：JavBus `dv` cookie 持久化文件 |
 | `JAVBUS_DV_COOKIE` | 可选：直接给 `dv` cookie（如 `1`），跳过答题 |
