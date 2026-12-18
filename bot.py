@@ -68,6 +68,7 @@ import bbboss_client
 import javdb_client as jdb
 import av123_client
 import sukebei_client
+import javbus_client
 from config import config
 from translator import translate
 
@@ -273,10 +274,43 @@ def build_detail(d: dict, magnets: list[dict]) -> str:
         parts.append("\n🧲 暂无磁力")
     if d.get("source") == "123av":
         parts.append(f'\n🔗 <a href="https://123av.com/cn/v/{_esc(d.get("id"))}">123AV 详情页</a>'
-                     f'\n<i>ℹ️ JavDB 暂不可用，本次为备用源（123AV + sukebei）结果</i>')
+                     f'\n<i>ℹ️ JavDB 暂不可用，本次为备用源（123AV + JavBus/sukebei）结果</i>')
     else:
         parts.append(f'\n🔗 <a href="https://javdb.com/v/{_esc(d.get("id"))}">JavDB 详情页</a>')
     return "\n".join(parts)
+
+
+async def _fallback_magnets(code: str) -> list[dict]:
+    """JavBus + sukebei 合并磁力（按 hash 去重，中字优先 → 高清 → 体积）。"""
+    jb: list[dict] = []
+    if config.JAVBUS_ENABLED:
+        try:
+            jb = await javbus_client.search_magnets(code, 20)
+        except Exception as e:
+            log.warning("fetch_movie: javbus magnets failed for %s: %s", code, e)
+    sk: list[dict] = []
+    try:
+        sk = await sukebei_client.search_magnets(code, 20)
+    except Exception as e:
+        log.warning("fetch_movie: sukebei magnets failed for %s: %s", code, e)
+    merged: dict[str, dict] = {}
+    for m in list(jb) + list(sk):
+        h = (m.get("hash") or "").lower()
+        if not h:
+            continue
+        if h in merged:
+            cur = merged[h]
+            cur["cnsub"] = bool(cur.get("cnsub") or m.get("cnsub"))
+            cur["hd"] = bool(cur.get("hd") or m.get("hd"))
+            if not cur.get("size") and m.get("size"):
+                cur["size"] = m["size"]
+            if not cur.get("name") and m.get("name"):
+                cur["name"] = m["name"]
+        else:
+            merged[h] = dict(m)
+    out = list(merged.values())
+    out.sort(key=lambda m: (bool(m.get("cnsub")), bool(m.get("hd")), m.get("size") or 0), reverse=True)
+    return out[:config.MAGNET_COUNT]
 
 
 async def fetch_movie(code: str) -> dict | None:
@@ -319,13 +353,13 @@ async def fetch_movie(code: str) -> dict | None:
                         key, e.kind)
             magnets = []
         if not magnets:
-            # JavDB 有片无磁力：sukebei 补磁力
-            magnets = await sukebei_client.search_magnets(key, config.MAGNET_COUNT)
+            # JavDB 有片无磁力：JavBus + sukebei 补磁力
+            magnets = await _fallback_magnets(key)
         result = {"detail": detail, "magnets": magnets, "source": "javdb"}
     else:
-        # JavDB 没找到或挂了：123av 拿详情 + sukebei 拿磁力
+        # JavDB 没找到或挂了：123av 拿详情 + JavBus/sukebei 拿磁力
         detail = await av123_client.get_detail(key)
-        magnets = await sukebei_client.search_magnets(key, config.MAGNET_COUNT)
+        magnets = await _fallback_magnets(key)
         if not detail:
             if magnets and javdb_broken:
                 # 123av 没详情但 sukebei 有磁力：合成最小详情先让求片能走

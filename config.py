@@ -40,6 +40,13 @@ class Config:
     WEBHOOK_PORT: int = int(_get("WEBHOOK_PORT", "8080") or 8080)
     WEBHOOK_TOKEN: str = _get("WEBHOOK_TOKEN", "")  # 可选，?token=xxx 校验
 
+    # JavBus 磁力备用源（自动过驾考验证，拿到 dv cookie）
+    JAVBUS_ENABLED: bool = _get("JAVBUS_ENABLED", "true").lower() not in ("0", "false", "no")
+    JAVBUS_BASE_URL: str = _get("JAVBUS_BASE_URL", "https://www.javbus.com").rstrip("/")
+    JAVBUS_COOKIE_FILE: str = _get("JAVBUS_COOKIE_FILE", "")   # 可选：dv cookie 持久化文件
+    JAVBUS_QUIZ_FILE: str = _get("JAVBUS_QUIZ_FILE", "")       # 可选：额外题库 JSON
+    JAVBUS_DV_COOKIE: str = _get("JAVBUS_DV_COOKIE", "")       # 可选：直接给 dv cookie（如 1）
+
     # 求片后自动下载（中文优先的最优磁力），默认开
     AUTO_DOWNLOAD: bool = _get("AUTO_DOWNLOAD", "true").lower() not in ("0", "false", "no")
 
