@@ -794,7 +794,7 @@ async def handle_request(msg, code: str, user_id: int, username: str, app: Appli
                          replace_old: list | None = None):
     """处理一次求片。
 
-    chosen_magnets=None 且磁力多于一条时，先让用户自选（选完回调带
+    chosen_magnets=None 且找到磁力（哪怕只有一条）时，先让用户自选确认（选完回调带
     chosen_magnets 再进本函数，此时重新走全部校验/查重/扣费）；
     自选单条时只下那一条（失败不偷偷换别的），自动选则传完整列表。
     replace_old 非空 = 用户已确认替换片源（旧条目列表），跳过在库拒绝，
@@ -922,10 +922,10 @@ async def handle_request(msg, code: str, user_id: int, username: str, app: Appli
         return
     d = result["detail"]
 
-    # 3.2) 自选磁力：多于一条且还没选 → 展示候选等用户点（此时未登记、
+    # 3.2) 自选磁力：找到磁力（哪怕只有一条）且还没选 → 展示候选等用户点（此时未登记、
     # 未扣费；超时取消不扣）。pending 重试/管理员手动等内部路径不走这里，
     # 维持自动选默认。
-    if chosen_magnets is None and config.AUTO_DOWNLOAD and len(result["magnets"]) > 1:
+    if chosen_magnets is None and config.AUTO_DOWNLOAD and len(result["magnets"]) >= 1:
         token = secrets.token_urlsafe(8)
         text, kb = _magnet_choice_view(code, result["magnets"], token)
         await thinking.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=kb,
@@ -1025,8 +1025,17 @@ async def handle_request(msg, code: str, user_id: int, username: str, app: Appli
 
     replace_note = ("🔁 这是替换片源：新片入库后会删除求片库里的旧片源。\n"
                     if replace_old else "")
+    # 0 条磁力时明说暂无磁力等自动重试，别让用户误会已下单
+    has_magnet = bool(chosen_magnets if chosen_magnets is not None
+                      else result["magnets"])
+    if has_magnet:
+        status_note = "入库后会通知你！"
+    elif config.AUTO_DOWNLOAD:
+        status_note = "暂无磁力，已登记等自动重试，找到磁力后会自动下载、入库后通知你！"
+    else:
+        status_note = "暂无磁力，已登记等待管理员手动提供磁力。"
     await thinking.edit_text(
-        f"📩 求片 <code>{_esc(code)}</code> 已登记（#{rid}）{cost_info}，入库后会通知你！\n"
+        f"📩 求片 <code>{_esc(code)}</code> 已登记（#{rid}）{cost_info}，{status_note}\n"
         f"{replace_note}".rstrip(),
         parse_mode=ParseMode.HTML)
 
@@ -1058,7 +1067,8 @@ def _request_rules_text() -> str:
         f"· 每日上限：普通 {config.REQ_DAILY_NORMAL} 次，白名单 {config.REQ_DAILY_WHITELIST} 次\n"
         "· 求片前需绑定步兵营地 Emby 账号\n"
         "· 求片只能私聊 bot（群里不能求，/s 搜索群里可以）\n"
-        "· 磁力有多条时可自选下哪一条，10 分钟未选取消且不扣子弹\n"
+        "· 找到磁力后可自选下哪一条（只有一条也要确认），10 分钟未选取消且不扣子弹\n"
+        "· 暂无磁力时先登记等自动重试，找到后自动下载\n"
         "· 已在库 / 已有人求过的不扣子弹（重复求记为同求，入库私聊通知）\n"
         f"· 已在「{config.EMBY_REQUEST_LIBRARY_NAME}」库的可选替换片源：下新片、入库后删旧片源，扣费同普通求片\n"
         "· 还没进 PikPak 的求片可用 /cancel id 自助撤回，退子弹、次数恢复"
@@ -1936,7 +1946,7 @@ async def _pikpak_worker(app: Application, rid: int, magnets: list,
         _cleanup_cover(cover_path)
 
     if not magnets:
-        await _report("⏳", "⏳ 状态：暂无磁力源，等待管理员手动提供磁力")
+        await _report("⏳", "⏳ 状态：暂无磁力，已登记等自动重试")
         return
 
     loop = asyncio.get_running_loop()

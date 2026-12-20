@@ -121,10 +121,6 @@ class DbTest(unittest.TestCase):
         self.assertEqual([r["id"] for r in pending], [rid])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class ExtraTest(unittest.TestCase):
     def setUp(self):
         emby_client._neg_cache.clear()
@@ -166,3 +162,7 @@ class ExtraTest(unittest.TestCase):
             ok, msg = emby_client.delete_item("x")
         self.assertTrue(ok)
         self.assertEqual(msg, "")
+
+
+if __name__ == "__main__":
+    unittest.main()
