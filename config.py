@@ -17,6 +17,11 @@ class Config:
     # Emby
     EMBY_URL: str = _get("EMBY_URL").rstrip("/")
     EMBY_API_KEY: str = _get("EMBY_API_KEY")
+    # 「群友求片」媒体库：求片命中此库时提供「替换片源」选项，
+    # 其他库命中只提示已存在、不提供替换。
+    EMBY_REQUEST_LIBRARY_ID: str = _get(
+        "EMBY_REQUEST_LIBRARY_ID", "c090ab3a-336d-4470-b612-9741e99c3019")
+    EMBY_REQUEST_LIBRARY_NAME: str = _get("EMBY_REQUEST_LIBRARY_NAME", "群友求片")
 
     # 下载
     JAVDB_BIN: str = _get("JAVDB_BIN", os.path.expanduser("~/bin/javdb"))

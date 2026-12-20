@@ -68,6 +68,14 @@ def _migrate(c):
         c.execute("ALTER TABLE requests ADD COLUMN last_retry_at REAL DEFAULT 0")
     if "retry_count" not in cols:
         c.execute("ALTER TABLE requests ADD COLUMN retry_count INTEGER DEFAULT 0")
+    if "replace_old_items" not in cols:
+        # 替换片源：求片时求片库里旧条目 JSON [{id,name,path,sources}]，
+        # 空 = 普通求片。新片入库判定与删旧都靠它。
+        c.execute("ALTER TABLE requests ADD COLUMN replace_old_items TEXT DEFAULT ''")
+    if "replace_state" not in cols:
+        # '' 普通求片 / awaiting_new 等新片入库 / delete_pending 删旧失败待重试
+        # / manual 新旧合并或删不掉、待管理员手动删旧 / done 旧已删
+        c.execute("ALTER TABLE requests ADD COLUMN replace_state TEXT DEFAULT ''")
 
 
 @contextlib.contextmanager
@@ -97,15 +105,33 @@ def init_db():
 
 
 def add_request(code: str, title_cn: str, user_id: int, username: str,
-                cost: int = 0) -> int:
+                cost: int = 0, replace_old_items: str = "") -> int:
     now = time.time()
+    state = "awaiting_new" if replace_old_items else ""
     with _conn() as c:
         cur = c.execute(
             "INSERT INTO requests (code, title_cn, user_id, username, cost,"
-            " created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (code.upper(), title_cn, user_id, username, int(cost), now, now),
+            " replace_old_items, replace_state, created_at, updated_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (code.upper(), title_cn, user_id, username, int(cost),
+             replace_old_items, state, now, now),
         )
         return cur.lastrowid
+
+
+def update_replace_state(rid: int, state: str) -> None:
+    with _conn() as c:
+        c.execute("UPDATE requests SET replace_state = ?, updated_at = ?"
+                  " WHERE id = ?", (state, time.time(), rid))
+
+
+def list_replace_delete_pending() -> list[dict]:
+    """已入库但删旧失败、待重试删旧的替换求片。"""
+    with _conn() as c:
+        rows = c.execute(
+            "SELECT * FROM requests WHERE status = 'fulfilled'"
+            " AND replace_state = 'delete_pending' ORDER BY id").fetchall()
+        return [dict(r) for r in rows]
 
 
 def delete_request(rid: int) -> None:

@@ -29,6 +29,7 @@ import asyncio
 import contextlib
 import hmac
 import html
+import json
 from concurrent.futures import ThreadPoolExecutor
 import logging
 import os
@@ -226,6 +227,58 @@ async def _magnet_choice_timeout(app: Application, token: str):
             parse_mode=ParseMode.HTML)
     except Exception:
         pass
+
+
+# 待用户确认的替换片源：token -> {code,user_id,username,old_items,chat_id,msg_id,expires}
+# 求片番号已在「群友求片」库时先问用户是否替换；超时未选取消、不扣费
+# （与磁力自选同一 TTL）。其他库命中不走这里，只提示已存在。
+_replace_choices: dict[str, dict] = {}
+
+
+def _replace_choice_view(code: str, old_items: list[dict], token: str):
+    """组装替换片源确认文案 + 键盘。"""
+    names = "\n".join(f"· {_esc(i['name'][:80])}" for i in old_items[:3])
+    text = (
+        f"✅ <code>{_esc(code)}</code> 已经在「{_esc(config.EMBY_REQUEST_LIBRARY_NAME)}」"
+        f"媒体库了：\n{names}\n\n"
+        "🔁 <b>替换片源</b>：重新下载一份新的，新片入库后删除求片库里的旧片源"
+        "（删旧留新，其他媒体库的不动）。\n"
+        "扣费与普通求片一致，选完磁力才扣。\n"
+        f"⏱️ {_MAGNET_CHOICE_TTL // 60} 分钟内未选将取消（不扣子弹）。"
+    )
+    kb = InlineKeyboardMarkup([[
+        InlineKeyboardButton("🔁 替换片源", callback_data=f"rp:{token}:y"),
+        InlineKeyboardButton("❌ 不用了", callback_data=f"rp:{token}:x"),
+    ]])
+    return text, kb
+
+
+async def _replace_choice_timeout(app: Application, token: str):
+    """替换确认超时：清掉待选状态并改文案（不扣费、不登记）。"""
+    await asyncio.sleep(_MAGNET_CHOICE_TTL)
+    item = _replace_choices.pop(token, None)
+    if not item:
+        return
+    try:
+        await app.bot.edit_message_text(
+            chat_id=item["chat_id"], message_id=item["msg_id"],
+            text=f"⌛ <code>{_esc(item['code'])}</code> 替换片源确认超时，已取消（未扣子弹）。\n"
+                 "想替换的话重新 /q 即可。",
+            parse_mode=ParseMode.HTML)
+    except Exception:
+        pass
+
+
+def _parse_replace_old(req: dict) -> list[dict]:
+    """从求片记录解析替换旧条目列表；普通求片返回空。"""
+    raw = (req or {}).get("replace_old_items") or ""
+    if not raw:
+        return []
+    try:
+        items = json.loads(raw)
+    except Exception:
+        return []
+    return items if isinstance(items, list) else []
 
 
 def _esc(s) -> str:
@@ -635,6 +688,29 @@ async def _notify_followers(app: Application, req: dict, text: str):
                         f["user_id"], req["id"], e)
 
 
+async def _notify_admins(app: Application, text: str):
+    """私聊通知全部管理员；发不出去忽略。"""
+    for admin_id in config.ADMIN_IDS:
+        try:
+            await app.bot.send_message(chat_id=admin_id, text=text,
+                                       parse_mode=ParseMode.HTML)
+        except Exception as e:
+            log.warning("notify admin %s failed: %s", admin_id, e)
+
+
+def _delete_old_items(old_items: list[dict]) -> tuple[int, list[str]]:
+    """逐个删除旧条目并复查确认。返回 (删掉数, 失败说明列表)。同步函数。"""
+    deleted = 0
+    failed: list[str] = []
+    for item in old_items:
+        ok, err = emby_client.delete_item(str(item.get("id") or ""))
+        if ok:
+            deleted += 1
+        else:
+            failed.append(f"{item.get('name') or item.get('id')}：{err}")
+    return deleted, failed
+
+
 # ---------- 求片通知文案 ----------
 def _user_mention(username: str, user_id: int) -> str:
     name = _esc(username or str(user_id))
@@ -695,40 +771,73 @@ async def send_report(app: Application, req: dict, title: str, title_emoji: str,
     return ""
 
 
+async def _gate_check(user_id: int) -> tuple[dict | None, str | None]:
+    """bb_boss 门禁：返回 (buser, 错误文案)；管理员与通过者错误文案为 None。"""
+    if is_admin(user_id):
+        return None, None
+    status0, buser = await asyncio.get_running_loop().run_in_executor(
+        _sync_executor, bbboss_client.get_user, user_id)
+    if status0 == "api_error":
+        return None, "⚠️ 用户系统暂时连不上，稍后再试。"
+    if status0 == "no_user" or not bbboss_client.can_request(buser):
+        return None, ("❌ 求片需要先绑定步兵营地 Emby 账号且账号未被禁用。\n"
+                      "请先去 @bb_boss 完成绑定，再来求片！")
+    return buser, None
+
+
 async def handle_request(msg, code: str, user_id: int, username: str, app: Application,
-                         chosen_magnets: list | None = None):
+                         chosen_magnets: list | None = None,
+                         replace_old: list | None = None):
     """处理一次求片。
 
     chosen_magnets=None 且磁力多于一条时，先让用户自选（选完回调带
     chosen_magnets 再进本函数，此时重新走全部校验/查重/扣费）；
     自选单条时只下那一条（失败不偷偷换别的），自动选则传完整列表。
+    replace_old 非空 = 用户已确认替换片源（旧条目列表），跳过在库拒绝，
+    登记时把旧条目记进记录，新片入库后删旧。
     """
     code = code.strip().upper()
     thinking = await msg.reply_text(f"📩 正在处理求片 <code>{_esc(code)}</code>…", parse_mode=ParseMode.HTML)
 
-    # 1) 已在 Emby？（同步 urllib，必须扔出 event loop）
-    in_lib, lib_name = await asyncio.get_running_loop().run_in_executor(_sync_executor, emby_client.is_in_library, code)
-    if in_lib:
-        await thinking.edit_text(
-            f"✅ <code>{_esc(code)}</code> 已经在库了！\n{_esc(lib_name)}",
-            parse_mode=ParseMode.HTML)
-        return
+    # 1) 已在 Emby？分库查：命中「群友求片」库 → 问用户是否替换片源；
+    # 只命中其他库 → 提示已存在、不提供替换。（同步 urllib，扔出 event loop）
+    buser = None
+    gate_done = False
+    if replace_old is None:
+        lookup = await asyncio.get_running_loop().run_in_executor(
+            _sync_executor, emby_client.lookup_code, code)
+        if lookup["request_items"]:
+            # 替换是真求片：先过门禁，未绑定/被封连选择都不给
+            buser, gate_err = await _gate_check(user_id)
+            gate_done = True
+            if gate_err:
+                await thinking.edit_text(gate_err, parse_mode=ParseMode.HTML)
+                return
+            token = secrets.token_urlsafe(8)
+            text, kb = _replace_choice_view(code, lookup["request_items"], token)
+            await thinking.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=kb,
+                                     disable_web_page_preview=True)
+            _replace_choices[token] = {
+                "code": code, "user_id": user_id, "username": username,
+                "old_items": lookup["request_items"],
+                "chat_id": thinking.chat_id, "msg_id": thinking.message_id,
+                "expires": time.time() + _MAGNET_CHOICE_TTL,
+            }
+            asyncio.create_task(_replace_choice_timeout(app, token))
+            return
+        if lookup["other_items"]:
+            await thinking.edit_text(
+                f"✅ <code>{_esc(code)}</code> 已经在库了！\n"
+                f"{_esc(lookup['other_items'][0]['name'])}",
+                parse_mode=ParseMode.HTML)
+            return
 
     # 1.5) 门禁前置：未绑定/被封用户连重复求片分支也不能进
     # （防未绑定用户触发已有求片的 PikPak 下载、刷同求通知）
-    buser = None
-    if not is_admin(user_id):
-        status0, buser = await asyncio.get_running_loop().run_in_executor(
-            _sync_executor, bbboss_client.get_user, user_id)
-        if status0 == "api_error":
-            await thinking.edit_text("⚠️ 用户系统暂时连不上，稍后再试。",
-                                     parse_mode=ParseMode.HTML)
-            return
-        if status0 == "no_user" or not bbboss_client.can_request(buser):
-            await thinking.edit_text(
-                "❌ 求片需要先绑定步兵营地 Emby 账号且账号未被禁用。\n"
-                "请先去 @bb_boss 完成绑定，再来求片！",
-                parse_mode=ParseMode.HTML)
+    if not gate_done:
+        buser, gate_err = await _gate_check(user_id)
+        if gate_err:
+            await thinking.edit_text(gate_err, parse_mode=ParseMode.HTML)
             return
 
     # 2) 已有人求过？
@@ -821,6 +930,7 @@ async def handle_request(msg, code: str, user_id: int, username: str, app: Appli
             "code": code, "user_id": user_id, "username": username,
             "magnets": result["magnets"], "chat_id": thinking.chat_id,
             "msg_id": thinking.message_id,
+            "replace_old": replace_old,
             "expires": time.time() + _MAGNET_CHOICE_TTL,
         }
         asyncio.create_task(_magnet_choice_timeout(app, token))
@@ -860,8 +970,10 @@ async def handle_request(msg, code: str, user_id: int, username: str, app: Appli
                     # 4) 先入库（插入失败直接报，子弹还没扣）
                     actual_cost = cost if (rule and not free_now) else 0
                     try:
-                        rid = db.add_request(code, title_cn, user_id, username,
-                                             cost=actual_cost)
+                        rid = db.add_request(
+                            code, title_cn, user_id, username, cost=actual_cost,
+                            replace_old_items=(json.dumps(replace_old, ensure_ascii=False)
+                                               if replace_old else ""))
                     except Exception:
                         log.exception("add_request failed for %s", code)
                         add_failed = True
@@ -907,8 +1019,11 @@ async def handle_request(msg, code: str, user_id: int, username: str, app: Appli
     cover_path = await _download_cover(code, cover,
                                        direct=result.get("source") != "javdb") if cover else None
 
+    replace_note = ("🔁 这是替换片源：新片入库后会删除求片库里的旧片源。\n"
+                    if replace_old else "")
     await thinking.edit_text(
-        f"📩 求片 <code>{_esc(code)}</code> 已登记（#{rid}）{cost_info}，入库后会通知你！",
+        f"📩 求片 <code>{_esc(code)}</code> 已登记（#{rid}）{cost_info}，入库后会通知你！\n"
+        f"{replace_note}".rstrip(),
         parse_mode=ParseMode.HTML)
 
     # 6) 自动下载：自选单条只下那一条，自动选依次尝试最优磁力（中字优先）；
@@ -941,6 +1056,7 @@ def _request_rules_text() -> str:
         "· 求片只能私聊 bot（群里不能求，/s 搜索群里可以）\n"
         "· 磁力有多条时可自选下哪一条，10 分钟未选取消且不扣子弹\n"
         "· 已在库 / 已有人求过的不扣子弹（重复求记为同求，入库私聊通知）\n"
+        f"· 已在「{config.EMBY_REQUEST_LIBRARY_NAME}」库的可选替换片源：下新片、入库后删旧片源，扣费同普通求片\n"
         "· 还没进 PikPak 的求片可用 /cancel id 自助撤回，退子弹、次数恢复"
     )
 
@@ -1117,7 +1233,50 @@ async def magnet_choice_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE)
     except Exception:
         pass
     await handle_request(query.message, item["code"], item["user_id"],
-                         item["username"], ctx.application, chosen_magnets=chosen)
+                         item["username"], ctx.application, chosen_magnets=chosen,
+                         replace_old=item.get("replace_old"))
+
+
+async def replace_choice_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """替换片源确认回调：校验本人+未过期，消费后走正常求片流程。"""
+    query = update.callback_query
+    parts = (query.data or "").split(":")
+    if len(parts) != 3:
+        await query.answer()
+        return
+    _, token, choice = parts
+    item = _replace_choices.get(token)
+    if not item or time.time() > item["expires"]:
+        _replace_choices.pop(token, None)
+        await query.answer("已超时或已处理，请重新 /q 求片。", show_alert=True)
+        return
+    if query.from_user.id != item["user_id"]:
+        await query.answer("这是别人的求片选择，你不能替他选。", show_alert=True)
+        return
+    if not CODE_INPUT_RE.match(item["code"]):
+        _replace_choices.pop(token, None)
+        await query.answer("番号格式不对。", show_alert=True)
+        return
+    # 先消费再处理：防重复点击重复受理
+    _replace_choices.pop(token, None)
+    await query.answer()
+    if choice != "y":
+        try:
+            await query.edit_message_text(
+                f"❌ 已取消替换 <code>{_esc(item['code'])}</code>，旧片源保留（未扣子弹）。",
+                parse_mode=ParseMode.HTML)
+        except Exception:
+            pass
+        return
+    try:
+        await query.edit_message_text(
+            f"🔁 <code>{_esc(item['code'])}</code> 已确认替换片源，正在受理…",
+            parse_mode=ParseMode.HTML)
+    except Exception:
+        pass
+    await handle_request(query.message, item["code"], item["user_id"],
+                         item["username"], ctx.application,
+                         replace_old=item["old_items"])
 
 
 def _is_group_chat(update: Update) -> bool:
@@ -1965,10 +2124,15 @@ async def cmd_done(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("❌ 没有这个求片。")
         return
     db.update_status(rid, "fulfilled")
+    note = ""
+    if _parse_replace_old(req) and req.get("replace_state") == "awaiting_new":
+        # 替换求片手动标入库：旧片源还没删，标记待手动处理别丢尾巴
+        db.update_replace_state(rid, "manual")
+        note = "\n🔁 这是替换片源，旧片源尚未删除，请手动删除旧条目/文件。"
     await _notify_followers(
         ctx.application, req,
         f"🎊 你同求的 <code>{_esc(req['code'])}</code> 已入库，请刷新 Emby 观看！")
-    await update.message.reply_text(f"✅ #{rid} 已手动标记入库。")
+    await update.message.reply_text(f"✅ #{rid} 已手动标记入库。{note}")
 
 
 # ---------- pending 定期重试找磁力 ----------
@@ -2015,12 +2179,16 @@ async def retry_pending_once(app: Application, force: bool = False) -> dict:
                 continue
             stats["checked"] += 1
             db.mark_retry(rid)
-            # 已入库就别再下：原子翻 fulfilled + 通知（与入库检查同口径）
-            try:
-                in_lib, _ = await asyncio.get_running_loop().run_in_executor(
-                    _sync_executor, emby_client.is_in_library, code)
-            except Exception:
+            # 已入库就别再下：原子翻 fulfilled + 通知（与入库检查同口径）。
+            # 替换片源的旧片本就在库，不能据此判入库——新片判定归入库检查。
+            if _parse_replace_old(req):
                 in_lib = False
+            else:
+                try:
+                    in_lib, _ = await asyncio.get_running_loop().run_in_executor(
+                        _sync_executor, emby_client.is_in_library, code)
+                except Exception:
+                    in_lib = False
             if in_lib:
                 async with _check_lock:
                     fulfilled = db.try_fulfill(rid)
@@ -2216,6 +2384,57 @@ _check_library_running = False
 _check_library_pending = False
 
 
+
+async def _check_replace_once(app: Application, r: dict, old_items: list[dict]):
+    """替换片源入库判定：新片进求片库后翻 fulfilled 并删旧。
+
+    新条目出现 → API 删旧条目并复查，删不掉记 delete_pending 每轮重试
+    + 通知管理员；新旧合并成同一条目多版本 → 不删条目（会连新片一起
+    删），记 manual 并通知管理员手动删旧文件。没看到新片源就继续等。
+    """
+    items = await asyncio.get_running_loop().run_in_executor(
+        _sync_executor, emby_client.find_in_library, r["code"],
+        config.EMBY_REQUEST_LIBRARY_ID)
+    verdict = emby_client.classify_replace(items, old_items)
+    if verdict == "none":
+        return
+    async with _check_lock:
+        fulfilled = db.try_fulfill(r["id"])
+    if not fulfilled:
+        return
+    if verdict == "new_item":
+        deleted, failed = await asyncio.get_running_loop().run_in_executor(
+            _sync_executor, _delete_old_items, old_items)
+        if failed:
+            db.update_replace_state(r["id"], "delete_pending")
+            status_line = ("✅ 状态：新片源已入库，旧片源删除失败，"
+                           "已通知管理员处理（会自动重试）")
+            await _notify_admins(
+                app, f"⚠️ 替换片源 #{r['id']} <code>{_esc(r['code'])}</code> "
+                     f"新片已入库，但旧条目删除失败：\n"
+                     + "\n".join(_esc(f) for f in failed)
+                     + "\n每轮入库检查会自动重试，也可手动删除。")
+        else:
+            db.update_replace_state(r["id"], "done")
+            status_line = f"✅ 状态：新片源已入库，旧片源已删除（{deleted} 个条目），请刷新观看"
+    else:  # merged
+        db.update_replace_state(r["id"], "manual")
+        old_paths = []
+        for o in old_items:
+            old_paths.extend(o.get("sources") or ([o["path"]] if o.get("path") else []))
+        status_line = "✅ 状态：新片源已入库（与旧片合并为同一条目），旧文件待管理员手动删除"
+        await _notify_admins(
+            app, f"⚠️ 替换片源 #{r['id']} <code>{_esc(r['code'])}</code> "
+                 "新片与旧片合并成同一条目多版本，bot 不能删条目"
+                 "（会连新片一起删），请手动删除旧文件：\n"
+                 + "\n".join(f"<code>{_esc(p)}</code>" for p in old_paths))
+    await send_report(app, r, "自动入库报告", "🎊", status_line)
+    await _notify_followers(
+        app, r,
+        f"🎊 你同求的 <code>{_esc(r['code'])}</code> 已入库，请刷新 Emby 观看！")
+    log.info("replace request #%d fulfilled (%s): %s", r["id"], verdict, r["code"])
+
+
 async def check_library_once(app: Application):
     """检查一次入库，有入库的发群通知（定时任务和 webhook 共用）。
 
@@ -2236,6 +2455,13 @@ async def check_library_once(app: Application):
     try:
         rows = db.list_by_status()
         for r in rows:
+            old_items = _parse_replace_old(r)
+            if old_items:
+                # 替换片源：旧片本就在求片库，不能用普通在库判定，
+                # 必须等新条目/新媒体源出现才算新片入库，然后删旧。
+                await _check_replace_once(app, r, old_items)
+                await asyncio.sleep(2)
+                continue
             in_lib, lib_name = await asyncio.get_running_loop().run_in_executor(
                 _sync_executor, emby_client.is_in_library, r["code"])
             if in_lib:
@@ -2249,6 +2475,25 @@ async def check_library_once(app: Application):
                         f"🎊 你同求的 <code>{_esc(r['code'])}</code> 已入库，"
                         "请刷新 Emby 观看！")
                     log.info("request #%d fulfilled: %s", r["id"], r["code"])
+            await asyncio.sleep(2)
+        # 删旧失败待重试的替换求片：每轮再试删，成功后通知管理员+求片人
+        for r in db.list_replace_delete_pending():
+            old_items = _parse_replace_old(r)
+            deleted, failed = await asyncio.get_running_loop().run_in_executor(
+                _sync_executor, _delete_old_items, old_items)
+            if not failed:
+                db.update_replace_state(r["id"], "done")
+                await _notify_admins(
+                    app, f"🔁 替换片源 #{r['id']} <code>{_esc(r['code'])}</code> "
+                         f"旧片源已删除（{deleted} 个条目）。")
+                try:
+                    await app.bot.send_message(
+                        chat_id=r["user_id"],
+                        text=f"🔁 <code>{_esc(r['code'])}</code> 替换完成："
+                             "新片源已入库，旧片源已删除。",
+                        parse_mode=ParseMode.HTML)
+                except Exception:
+                    pass
             await asyncio.sleep(2)
         # 手动磁力（不关联求片）同轮检查：只私聊通知管理员，不发群。
         await check_manual_once(app)
@@ -2386,6 +2631,7 @@ def main():
     app.add_handler(CallbackQueryHandler(dl_no_link_callback, pattern=r"^dlno:"))
     app.add_handler(CallbackQueryHandler(pick_candidate, pattern=r"^pick:"))
     app.add_handler(CallbackQueryHandler(magnet_choice_callback, pattern=r"^mq:"))
+    app.add_handler(CallbackQueryHandler(replace_choice_callback, pattern=r"^rp:"))
     app.add_handler(CallbackQueryHandler(panel_callback, pattern=r"^qp:"))
     app.add_handler(CallbackQueryHandler(my_page_callback, pattern=r"^my:"))
     app.add_handler(MessageHandler(filters.PHOTO, photo_search))
