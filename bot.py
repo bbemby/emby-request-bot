@@ -84,6 +84,10 @@ except ImportError:
 logging.basicConfig(
     format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO
 )
+# httpx/httpcore 的 INFO 日志会把完整请求 URL 打出来，Telegram API 的 URL
+# 里带 bot token 明文，必须压到 WARNING（bot 自身日志不受影响）。
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 log = logging.getLogger("emby_request_bot")
 
 CODE_RE = re.compile(r"^[A-Z0-9]+-[0-9]+$", re.I)
