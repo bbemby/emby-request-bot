@@ -106,10 +106,25 @@ def lookup_code(code: str) -> dict:
 
     求片库单独按 ParentId 查（全库搜索 limit 有限，可能漏掉求片库那份）；
     其他库 = 全库结果减去求片库条目 id。
+    两个库都没命中时写进 _neg_cache（与 is_in_library 共用 60s 负缓存），
+    避免重复 /q 同一番号反复打 Emby（每次最多 2×3 个请求）。
     """
+    code = code.strip().upper()
+    empty = {"request_items": [], "other_items": []}
+    if not code:
+        return empty
+    now = time.time()
+    if now - _neg_cache.get(code, 0) < _NEG_CACHE_TTL:
+        return empty
     request_items = find_in_library(code, config.EMBY_REQUEST_LIBRARY_ID)
     req_ids = {i["id"] for i in request_items}
     other_items = [i for i in find_in_library(code) if i["id"] not in req_ids]
+    if request_items or other_items:
+        _neg_cache.pop(code, None)
+    else:
+        _neg_cache[code] = now
+        for k in [k for k, t in _neg_cache.items() if now - t >= _NEG_CACHE_TTL]:
+            _neg_cache.pop(k, None)
     return {"request_items": request_items, "other_items": other_items}
 
 
@@ -195,6 +210,8 @@ def delete_item(item_id: str) -> tuple[bool, str]:
             netutil.read_capped(resp)
             status = resp.status
     except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return True, ""  # 条目已不存在 = 已删掉（重试删旧不再卡在 delete_pending）
         return False, f"HTTP {e.code}"
     except Exception as e:
         return False, str(e)

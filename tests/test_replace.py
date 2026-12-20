@@ -123,3 +123,46 @@ class DbTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ExtraTest(unittest.TestCase):
+    def setUp(self):
+        emby_client._neg_cache.clear()
+
+    def tearDown(self):
+        emby_client._neg_cache.clear()
+
+    def test_lookup_code_negative_cache(self):
+        calls = []
+
+        def fake_find(code, parent_id=""):
+            calls.append(parent_id)
+            return []
+
+        with mock.patch.object(emby_client, "find_in_library", fake_find):
+            out1 = emby_client.lookup_code("ABC-123")
+            out2 = emby_client.lookup_code("abc-123")
+        self.assertEqual(out1, {"request_items": [], "other_items": []})
+        self.assertEqual(out2, {"request_items": [], "other_items": []})
+        # 第一次 2 次查询（求片库 + 全库），第二次命中负缓存不再查
+        self.assertEqual(len(calls), 2)
+
+    def test_lookup_code_positive_not_cached(self):
+        calls = []
+
+        def fake_find(code, parent_id=""):
+            calls.append(parent_id)
+            return [{"id": "r1", "name": "ABC-123", "path": "/a.mp4", "sources": ["/a.mp4"]}]
+
+        with mock.patch.object(emby_client, "find_in_library", fake_find):
+            emby_client.lookup_code("ABC-123")
+            emby_client.lookup_code("ABC-123")
+        self.assertEqual(len(calls), 4)
+
+    def test_delete_404_treated_as_deleted(self):
+        import urllib.error
+        err = urllib.error.HTTPError("https://emby.example.com/emby/Items/x", 404, "nf", None, None)
+        with mock.patch.object(emby_client.urllib.request, "urlopen", side_effect=err):
+            ok, msg = emby_client.delete_item("x")
+        self.assertTrue(ok)
+        self.assertEqual(msg, "")

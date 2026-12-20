@@ -1188,6 +1188,9 @@ async def cmd_search(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def magnet_choice_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """自选磁力按钮回调：校验本人+未过期，消费后走正常求片流程。"""
     query = update.callback_query
+    if query.message is None:
+        await query.answer()
+        return
     parts = (query.data or "").split(":")
     if len(parts) != 3:
         await query.answer()
@@ -1205,6 +1208,24 @@ async def magnet_choice_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE)
         _magnet_choices.pop(token, None)
         await query.answer("番号格式不对。", show_alert=True)
         return
+    # 选项校验放到消费/answer 之前：无效选项只 answer 一次，不丢待选状态
+    magnets = item["magnets"]
+    if choice == "x":
+        chosen, label = None, ""
+    elif choice == "a":
+        chosen, label = magnets, "自动选（默认优先）"
+    else:
+        try:
+            idx = int(choice)
+        except ValueError:
+            await query.answer("选项无效，请重新 /q。", show_alert=True)
+            return
+        if not 0 <= idx < min(len(magnets), _MAGNET_CHOICE_MAX):
+            await query.answer("选项无效，请重新 /q。", show_alert=True)
+            return
+        chosen = [magnets[idx]]
+        tags = _magnet_tags(magnets[idx])
+        label = f"第 {idx + 1} 条" + (f"（{'·'.join(tags)}）" if tags else "")
     # 先消费再处理：防重复点击重复扣费（扣费本身另有幂等键兜底）
     _magnet_choices.pop(token, None)
     await query.answer()
@@ -1216,20 +1237,6 @@ async def magnet_choice_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE)
         except Exception:
             pass
         return
-    magnets = item["magnets"]
-    if choice == "a":
-        chosen, label = magnets, "自动选（默认优先）"
-    else:
-        try:
-            idx = int(choice)
-        except ValueError:
-            return
-        if not 0 <= idx < min(len(magnets), _MAGNET_CHOICE_MAX):
-            await query.answer("选项无效，请重新 /q。", show_alert=True)
-            return
-        chosen = [magnets[idx]]
-        tags = _magnet_tags(magnets[idx])
-        label = f"第 {idx + 1} 条" + (f"（{'·'.join(tags)}）" if tags else "")
     try:
         await query.edit_message_text(
             f"🧲 <code>{_esc(item['code'])}</code> 已选{label}，正在受理…",
@@ -1244,6 +1251,9 @@ async def magnet_choice_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE)
 async def replace_choice_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """替换片源确认回调：校验本人+未过期，消费后走正常求片流程。"""
     query = update.callback_query
+    if query.message is None:
+        await query.answer()
+        return
     parts = (query.data or "").split(":")
     if len(parts) != 3:
         await query.answer()

@@ -68,6 +68,8 @@ WantedBy=multi-user.target
 | `ADMIN_IDS` | 管理员 TG user id，逗号分隔 |
 | `FEEDBACK_GROUP_ID` | 求片反馈群组 id（通知发到这里） |
 | `EMBY_URL` / `EMBY_API_KEY` | Emby 服务器地址和 API Key |
+| `EMBY_REQUEST_LIBRARY_ID` | 「群友求片」媒体库 ID（命中该库时提供替换片源选项；不填用内置默认） |
+| `EMBY_REQUEST_LIBRARY_NAME` | 求片库显示名，默认 `群友求片` |
 | `CHECK_INTERVAL_MIN` | 入库检查间隔（分钟），默认 30 |
 | `PENDING_RETRY_HOURS` | pending（暂无磁力）重试找磁力间隔（小时），默认 6；老记录自动降频 |
 | `JAVBUS_ENABLED` | 是否启用 JavBus 磁力备用源，默认 true |
@@ -94,6 +96,8 @@ WantedBy=multi-user.target
 - **磁力源顺序**：**JavBus 优先**（自动答驾考题拿 `dv` cookie，内置 20 题题库，可配 `JAVBUS_QUIZ_FILE` / `JAVBUS_DV_COOKIE`）→ JavDB → sukebei RSS；JavDB 只在 JavBus 都拿不到时才用
 - **封面**：JavDB 图床图片加密，用 `javdb assets download` 解密后 `has_spoiler=True` 发送；TG file_id 缓存复用
 - **入库检查**：`GET /emby/Items?SearchTerm=<番号>`，标题命中才算数
+- **替换片源**：番号已在「群友求片」库时可选替换（下新片 → 新条目出现后删旧条目，删不掉自动重试；新旧合并为多版本时只提示管理员手动删文件）
+- **磁力自选**：磁力多于 1 条时先让用户选（10 分钟超时取消不扣费），排序 LTX > 中字 > 4K > 无码破解 > 高清 > VR
 - **数据**：SQLite 单文件，求片状态机 pending → pikpak_queued → pikpak_done → fulfilled
 
 ## 📝 开源协议
