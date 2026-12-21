@@ -193,6 +193,13 @@ def item_exists(item_id: str) -> bool | None:
         return None
 
 
+def is_readonly_delete_error(err: str) -> bool:
+    """FYMS 媒体挂载只读时删文件必失败（2026-12-21 实测：容器 /data
+    只读挂载，DELETE 条目 500 read-only file system），重试多少次都一样，
+    应直接转人工删旧文件，不要留在 delete_pending 里无限重试。"""
+    return "read-only file system" in (err or "").lower()
+
+
 def delete_item(item_id: str) -> tuple[bool, str]:
     """删除 Emby 条目（连同文件）。返回 (是否已确认删除, 错误信息)。
 
@@ -212,7 +219,15 @@ def delete_item(item_id: str) -> tuple[bool, str]:
     except urllib.error.HTTPError as e:
         if e.code == 404:
             return True, ""  # 条目已不存在 = 已删掉（重试删旧不再卡在 delete_pending）
-        return False, f"HTTP {e.code}"
+        # 带出响应体里的原因（如 read-only file system），只报 HTTP 500
+        # 管理员无从判断是暂时故障还是系统性删不掉。
+        detail = ""
+        try:
+            body = netutil.read_capped(e).decode("utf-8", "replace")
+            detail = str(json.loads(body).get("message") or "")[:200]
+        except Exception:
+            detail = ""
+        return False, f"HTTP {e.code}: {detail}" if detail else f"HTTP {e.code}"
     except Exception as e:
         return False, str(e)
     if status not in (200, 204):

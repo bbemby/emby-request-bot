@@ -155,6 +155,22 @@ class ExtraTest(unittest.TestCase):
             emby_client.lookup_code("ABC-123")
         self.assertEqual(len(calls), 4)
 
+    def test_delete_500_includes_reason_and_readonly_detected(self):
+        import io
+        import urllib.error
+        body = json.dumps({"message": "delete file /data/x.mp4: "
+                           "remove /data/x.mp4: read-only file system"}).encode()
+        err = urllib.error.HTTPError(
+            "https://emby.example.com/emby/Items/x", 500, "ise", None,
+            io.BytesIO(body))
+        with mock.patch.object(emby_client.urllib.request, "urlopen", side_effect=err):
+            ok, msg = emby_client.delete_item("x")
+        self.assertFalse(ok)
+        self.assertIn("HTTP 500", msg)
+        self.assertIn("read-only file system", msg)
+        self.assertTrue(emby_client.is_readonly_delete_error(msg))
+        self.assertFalse(emby_client.is_readonly_delete_error("HTTP 500"))
+
     def test_delete_404_treated_as_deleted(self):
         import urllib.error
         err = urllib.error.HTTPError("https://emby.example.com/emby/Items/x", 404, "nf", None, None)

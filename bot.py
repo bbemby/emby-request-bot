@@ -715,6 +715,18 @@ def _delete_old_items(old_items: list[dict]) -> tuple[int, list[str]]:
     return deleted, failed
 
 
+def _old_item_paths(old_items: list[dict]) -> list[str]:
+    paths: list[str] = []
+    for o in old_items:
+        paths.extend(o.get("sources") or ([o["path"]] if o.get("path") else []))
+    return paths
+
+
+def _readonly_delete_failed(failed: list[str]) -> bool:
+    """删旧失败是否因 FYMS 媒体挂载只读（重试无用，须人工删旧文件）。"""
+    return any(emby_client.is_readonly_delete_error(f) for f in failed)
+
+
 # ---------- 求片通知文案 ----------
 def _user_mention(username: str, user_id: int) -> str:
     name = _esc(username or str(user_id))
@@ -2429,7 +2441,22 @@ async def _check_replace_once(app: Application, r: dict, old_items: list[dict]):
     if verdict == "new_item":
         deleted, failed = await asyncio.get_running_loop().run_in_executor(
             _sync_executor, _delete_old_items, old_items)
-        if failed:
+        if failed and _readonly_delete_failed(failed):
+            # FYMS 媒体挂载只读：API 删条目要连文件一起删、必 500，
+            # 重试无用，直接记 manual 请管理员删旧文件后扫库清理条目。
+            db.update_replace_state(r["id"], "manual")
+            status_line = ("✅ 状态：新片源已入库，旧文件待管理员手动删除"
+                           "（FYMS 挂载只读，API 删不掉）")
+            await _notify_admins(
+                app, f"⚠️ 替换片源 #{r['id']} <code>{_esc(r['code'])}</code> "
+                     f"新片已入库，但旧条目删除失败（FYMS 媒体挂载只读，"
+                     f"重试无用）：\n"
+                     + "\n".join(_esc(f) for f in failed)
+                     + "\n请手动删除旧文件（连同所在旧文件夹残留），"
+                       "再扫库清理旧条目：\n"
+                     + "\n".join(f"<code>{_esc(p)}</code>"
+                                 for p in _old_item_paths(old_items)))
+        elif failed:
             db.update_replace_state(r["id"], "delete_pending")
             status_line = ("✅ 状态：新片源已入库，旧片源删除失败，"
                            "已通知管理员处理（会自动重试）")
@@ -2443,9 +2470,7 @@ async def _check_replace_once(app: Application, r: dict, old_items: list[dict]):
             status_line = f"✅ 状态：新片源已入库，旧片源已删除（{deleted} 个条目），请刷新观看"
     else:  # merged
         db.update_replace_state(r["id"], "manual")
-        old_paths = []
-        for o in old_items:
-            old_paths.extend(o.get("sources") or ([o["path"]] if o.get("path") else []))
+        old_paths = _old_item_paths(old_items)
         status_line = "✅ 状态：新片源已入库（与旧片合并为同一条目），旧文件待管理员手动删除"
         await _notify_admins(
             app, f"⚠️ 替换片源 #{r['id']} <code>{_esc(r['code'])}</code> "
@@ -2505,6 +2530,22 @@ async def check_library_once(app: Application):
             old_items = _parse_replace_old(r)
             deleted, failed = await asyncio.get_running_loop().run_in_executor(
                 _sync_executor, _delete_old_items, old_items)
+            if failed and _readonly_delete_failed(failed):
+                # 只读挂载重试多少次都删不掉：转 manual 通知管理员删旧
+                # 文件，别留在 delete_pending 里每轮静默失败。
+                db.update_replace_state(r["id"], "manual")
+                log.warning("replace #%d delete old readonly, manual: %s",
+                            r["id"], failed)
+                await _notify_admins(
+                    app, f"⚠️ 替换片源 #{r['id']} <code>{_esc(r['code'])}</code> "
+                         f"旧条目删除失败（FYMS 媒体挂载只读，重试无用），"
+                         f"请手动删除旧文件（连同所在旧文件夹残留），"
+                         f"再扫库清理旧条目：\n"
+                         + "\n".join(f"<code>{_esc(p)}</code>"
+                                     for p in _old_item_paths(old_items)))
+            elif failed:
+                log.warning("replace #%d delete old retry failed: %s",
+                            r["id"], failed)
             if not failed:
                 db.update_replace_state(r["id"], "done")
                 await _notify_admins(
