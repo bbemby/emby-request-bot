@@ -125,12 +125,32 @@ def update_replace_state(rid: int, state: str) -> None:
                   " WHERE id = ?", (state, time.time(), rid))
 
 
+def update_replace_state_if(rid: int, state: str, allowed: tuple) -> bool:
+    """仅当当前状态在 allowed 内才翻转（防宿主机已 done 后被重试轮改回）。"""
+    ph = ", ".join("?" * len(allowed))
+    with _conn() as c:
+        cur = c.execute(
+            f"UPDATE requests SET replace_state = ?, updated_at = ?"
+            f" WHERE id = ? AND replace_state IN ({ph})",
+            (state, time.time(), rid, *allowed))
+        return cur.rowcount > 0
+
+
 def list_replace_delete_pending() -> list[dict]:
     """已入库但删旧失败、待重试删旧的替换求片。"""
     with _conn() as c:
         rows = c.execute(
             "SELECT * FROM requests WHERE status = 'fulfilled'"
             " AND replace_state = 'delete_pending' ORDER BY id").fetchall()
+        return [dict(r) for r in rows]
+
+
+def list_replace_cleanup_pending() -> list[dict]:
+    """已入库、旧片源待宿主机清理的替换求片（manual/delete_pending）。"""
+    with _conn() as c:
+        rows = c.execute(
+            "SELECT * FROM requests WHERE status = 'fulfilled'"
+            " AND replace_state IN ('manual', 'delete_pending') ORDER BY id").fetchall()
         return [dict(r) for r in rows]
 
 

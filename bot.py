@@ -27,6 +27,7 @@ Emby webhook（library.new）会立即触发一次同样的检查。
 """
 import asyncio
 import contextlib
+import hashlib
 import hmac
 import html
 import json
@@ -2445,15 +2446,15 @@ async def _check_replace_once(app: Application, r: dict, old_items: list[dict]):
             # FYMS 媒体挂载只读：API 删条目要连文件一起删、必 500，
             # 重试无用，直接记 manual 请管理员删旧文件后扫库清理条目。
             db.update_replace_state(r["id"], "manual")
-            status_line = ("✅ 状态：新片源已入库，旧文件待管理员手动删除"
+            status_line = ("✅ 状态：新片源已入库，旧文件由宿主机自动清理"
                            "（FYMS 挂载只读，API 删不掉）")
             await _notify_admins(
                 app, f"⚠️ 替换片源 #{r['id']} <code>{_esc(r['code'])}</code> "
                      f"新片已入库，但旧条目删除失败（FYMS 媒体挂载只读，"
                      f"重试无用）：\n"
                      + "\n".join(_esc(f) for f in failed)
-                     + "\n请手动删除旧文件（连同所在旧文件夹残留），"
-                       "再扫库清理旧条目：\n"
+                     + "\n已转宿主机自动清理（删旧文件+扫库），"
+                       "失败会再通知。旧文件：\n"
                      + "\n".join(f"<code>{_esc(p)}</code>"
                                  for p in _old_item_paths(old_items)))
         elif failed:
@@ -2471,11 +2472,11 @@ async def _check_replace_once(app: Application, r: dict, old_items: list[dict]):
     else:  # merged
         db.update_replace_state(r["id"], "manual")
         old_paths = _old_item_paths(old_items)
-        status_line = "✅ 状态：新片源已入库（与旧片合并为同一条目），旧文件待管理员手动删除"
+        status_line = "✅ 状态：新片源已入库（与旧片合并为同一条目），旧文件由宿主机自动清理"
         await _notify_admins(
             app, f"⚠️ 替换片源 #{r['id']} <code>{_esc(r['code'])}</code> "
                  "新片与旧片合并成同一条目多版本，bot 不能删条目"
-                 "（会连新片一起删），请手动删除旧文件：\n"
+                 "（会连新片一起删），已转宿主机自动删旧文件，失败会再通知：\n"
                  + "\n".join(f"<code>{_esc(p)}</code>" for p in old_paths))
     await send_report(app, r, "自动入库报告", "🎊", status_line)
     await _notify_followers(
@@ -2533,21 +2534,24 @@ async def check_library_once(app: Application):
             if failed and _readonly_delete_failed(failed):
                 # 只读挂载重试多少次都删不掉：转 manual 通知管理员删旧
                 # 文件，别留在 delete_pending 里每轮静默失败。
-                db.update_replace_state(r["id"], "manual")
+                if not db.update_replace_state_if(
+                        r["id"], "manual", ("delete_pending",)):
+                    continue  # 宿主机已清理完，别改回 manual
                 log.warning("replace #%d delete old readonly, manual: %s",
                             r["id"], failed)
                 await _notify_admins(
                     app, f"⚠️ 替换片源 #{r['id']} <code>{_esc(r['code'])}</code> "
                          f"旧条目删除失败（FYMS 媒体挂载只读，重试无用），"
-                         f"请手动删除旧文件（连同所在旧文件夹残留），"
-                         f"再扫库清理旧条目：\n"
+                         f"已转宿主机自动清理，失败会再通知。旧文件：\n"
                          + "\n".join(f"<code>{_esc(p)}</code>"
                                      for p in _old_item_paths(old_items)))
             elif failed:
                 log.warning("replace #%d delete old retry failed: %s",
                             r["id"], failed)
             if not failed:
-                db.update_replace_state(r["id"], "done")
+                if not db.update_replace_state_if(
+                        r["id"], "done", ("delete_pending",)):
+                    continue
                 await _notify_admins(
                     app, f"🔁 替换片源 #{r['id']} <code>{_esc(r['code'])}</code> "
                          f"旧片源已删除（{deleted} 个条目）。")
@@ -2615,6 +2619,76 @@ async def _emby_webhook_handler(request):
     return web.Response(text="ok")
 
 
+# ---------- 替换片源宿主机清理接口 ----------
+# FYMS /data 只读挂载，bot API 删不掉旧文件；144 宿主机 rclone 挂载
+# 可写，由宿主机脚本轮询这里拿 manual/delete_pending 单、删旧文件+
+# 扫库后回报。鉴权用 WEBHOOK_TOKEN 做 HMAC 签名（密钥不走明文 HTTP）：
+# sig = HMAC_SHA256(token, f"{ts}\n{method}\n{path}\n{body}")，
+# ts 与服务器时间差 >300 秒拒绝防重放。
+
+def _replace_sig_ok(request, body: bytes) -> bool:
+    if not config.WEBHOOK_TOKEN:
+        return False
+    ts = request.headers.get("X-Replace-Ts", "")
+    sig = request.headers.get("X-Replace-Sig", "")
+    try:
+        if abs(time.time() - int(ts)) > 300:
+            return False
+    except ValueError:
+        return False
+    msg = f"{ts}\n{request.method}\n{request.path}\n".encode() + body
+    expect = hmac.new(config.WEBHOOK_TOKEN.encode(), msg,
+                      hashlib.sha256).hexdigest()
+    return hmac.compare_digest(sig, expect)
+
+
+async def _replace_pending_handler(request):
+    if not _replace_sig_ok(request, b""):
+        return web.Response(status=403, text="forbidden")
+    jobs = []
+    for r in db.list_replace_cleanup_pending():
+        jobs.append({"id": r["id"], "code": r["code"],
+                     "replace_state": r["replace_state"],
+                     "old_items": _parse_replace_old(r)})
+    return web.json_response({"jobs": jobs})
+
+
+async def _replace_result_handler(request):
+    body = await request.read()
+    if not _replace_sig_ok(request, body):
+        return web.Response(status=403, text="forbidden")
+    try:
+        data = json.loads(body or b"{}")
+        rid = int(data["id"])
+        ok = bool(data["ok"])
+    except Exception:
+        return web.Response(status=400, text="bad request")
+    detail = str(data.get("detail") or "")[:500]
+    req = db.get_request(rid)
+    if not req or req.get("replace_state") not in ("manual", "delete_pending"):
+        return web.json_response({"ignored": True})
+    bot_app = request.app["bot_app"]
+    if ok:
+        db.update_replace_state(rid, "done")
+        await _notify_admins(
+            bot_app, f"🔁 替换片源 #{rid} <code>{_esc(req['code'])}</code> "
+                     f"旧片源已由宿主机自动删除。{_esc(detail)}")
+        try:
+            await bot_app.bot.send_message(
+                chat_id=req["user_id"],
+                text=f"🔁 <code>{_esc(req['code'])}</code> 替换完成："
+                     "新片源已入库，旧片源已删除。",
+                parse_mode=ParseMode.HTML)
+        except Exception:
+            pass
+    else:
+        log.warning("replace #%d host cleanup failed: %s", rid, detail)
+        await _notify_admins(
+            bot_app, f"⚠️ 替换片源 #{rid} <code>{_esc(req['code'])}</code> "
+                     f"宿主机自动删旧失败，需手动处理：{_esc(detail)}")
+    return web.json_response({"ok": True})
+
+
 async def _start_webhook_server(bot_app: Application):
     if web is None:
         log.warning("aiohttp not installed, emby webhook disabled")
@@ -2622,6 +2696,8 @@ async def _start_webhook_server(bot_app: Application):
     aapp = web.Application()
     aapp["bot_app"] = bot_app
     aapp.router.add_post("/emby-webhook", _emby_webhook_handler)
+    aapp.router.add_get("/replace-pending", _replace_pending_handler)
+    aapp.router.add_post("/replace-result", _replace_result_handler)
     runner = web.AppRunner(aapp, access_log=None)  # 关 access log：webhook URL 带 token，不能进 journal
     await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", config.WEBHOOK_PORT).start()

@@ -182,3 +182,29 @@ class ExtraTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CleanupPendingTest(unittest.TestCase):
+    def test_pending_list_and_conditional_state(self):
+        from config import config
+        with tempfile.TemporaryDirectory() as td:
+            old = config.DB_PATH
+            config.DB_PATH = os.path.join(td, "t.db")
+            try:
+                db.init_db()
+                rid = db.add_request(
+                    "ABC-123", "", 1, "u", 0,
+                    '[{"id":"1","path":"/data/x/ABC-123.mp4"}]')
+                self.assertEqual(db.list_replace_cleanup_pending(), [])
+                db.update_status(rid, "fulfilled")
+                db.update_replace_state(rid, "manual")
+                jobs = db.list_replace_cleanup_pending()
+                self.assertEqual([j["id"] for j in jobs], [rid])
+                self.assertTrue(db.update_replace_state_if(
+                    rid, "done", ("manual", "delete_pending")))
+                self.assertFalse(db.update_replace_state_if(
+                    rid, "manual", ("delete_pending",)))
+                self.assertEqual(db.get_request(rid)["replace_state"], "done")
+                self.assertEqual(db.list_replace_cleanup_pending(), [])
+            finally:
+                config.DB_PATH = old
